@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    Color32, FontId, Painter, PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    TextWrapMode, Ui, pos2, vec2,
+    Color32, FontId, Painter, PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
 };
 use rustsniffer::config::{Color, Config, Style, extension};
 use rustsniffer::filter::Filtered;
@@ -25,6 +25,9 @@ const PADDING: f32 = 3.0;
 const MIN_OPEN: f32 = 34.0;
 const TRAIL: Duration = Duration::from_millis(700);
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+/// Longer lines wrap. Without a fixed limit, a tooltip could never get wider
+/// than the one before it.
+const TOOLTIP_WIDTH: f32 = 480.0;
 const TEXT: Color32 = Color32::from_rgb(28, 26, 24);
 pub const TAG_COLORS: [Color32; 4] = [
     Color32::from_rgb(220, 50, 50),
@@ -444,7 +447,7 @@ impl Map {
         }
         if id >= UNKNOWN {
             response.on_hover_ui_at_pointer(|ui| {
-                ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
+                ui.set_max_width(TOOLTIP_WIDTH);
                 ui.strong(if id == FREE { "Free space" } else { "Not scanned or not accessible" });
                 let size = if id == FREE { input.free } else { input.unknown };
                 ui.label(format::bytes(size.unwrap_or(0)));
@@ -455,6 +458,7 @@ impl Map {
             return;
         }
         response.on_hover_ui_at_pointer(|ui| {
+            ui.set_max_width(TOOLTIP_WIDTH);
             let tree = tree();
             let node = tree.node(id);
             let whole = input.size(&tree, input.root).max(1);
@@ -594,7 +598,7 @@ fn remap(rect: Rect, from: Rect, to: Rect) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Context, Event, Modifiers, RawInput};
+    use eframe::egui::{self, Context, Event, Modifiers, RawInput};
     use rustsniffer::filter::Filter;
     use rustsniffer::tree::{Entry, ROOT, flags};
 
@@ -629,6 +633,8 @@ mod tests {
         free: Option<u64>,
         filtered: Option<Filtered>,
         action: Option<Action>,
+        /// Lines that the sizes take in the tooltip, if it is open.
+        tooltip_rows: Option<usize>,
     }
 
     impl Harness {
@@ -645,6 +651,7 @@ mod tests {
                 free: None,
                 filtered: None,
                 action: None,
+                tooltip_rows: None,
             }
         }
 
@@ -680,6 +687,12 @@ mod tests {
             });
             // Nothing is rendered here, and egui panics on unhandled textures.
             output.textures_delta.clear();
+            self.tooltip_rows = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("on disk, ") => {
+                    Some(text.galley.rows.len())
+                }
+                _ => None,
+            });
         }
 
         fn settle(&mut self) {
@@ -803,6 +816,22 @@ mod tests {
         h.filtered = Some(filtered);
         h.settle();
         assert_eq!(h.map.blocks.len(), 3);
+    }
+
+    #[test]
+    fn tooltip_does_not_stay_narrow() {
+        let mut h = Harness::new();
+        h.config.keep_tooltip = true;
+        h.free = Some(500);
+        h.settle();
+        let (free, file) = (h.map.shown[&FREE].center(), h.rect(r"big\a.jpg").center());
+        for _ in 0..3 {
+            for pos in [free, file] {
+                h.frame(vec![Event::PointerMoved(pos)]);
+                h.settle();
+            }
+            assert_eq!(h.tooltip_rows, Some(1));
+        }
     }
 
     #[test]
