@@ -73,6 +73,7 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
         }
         match (loss.take(), result) {
             (_, Ok(result)) if closed.get() => return result,
+            (Some(_), Err(_)) if closed.get() => return Ok(()),
             (Some(why), _) => reason = Some(why),
             // The window did not open, which can happen while a driver restarts.
             (None, Ok(Err(error))) if reason.is_some() => {
@@ -160,6 +161,12 @@ impl Window {
 
 impl eframe::App for Window {
     fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        // A loss can go unnoticed until something happens, such as the user
+        // closing the window. It must not come back then.
+        let root = input.viewports.get(&ViewportId::ROOT);
+        if root.is_some_and(|root| root.close_requested()) {
+            self.closed.set(true);
+        }
         if self.loss.happened() {
             input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
         }
@@ -183,7 +190,9 @@ impl eframe::App for Window {
     }
 
     fn on_exit(&mut self) {
-        self.closed.set(!self.loss.happened());
+        if !self.loss.happened() {
+            self.closed.set(true);
+        }
     }
 
     fn output_hook(&mut self, _: &Context, output: &mut FullOutput) {
