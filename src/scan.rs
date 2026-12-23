@@ -5,11 +5,10 @@
 //! are only opened for rare cases (hard links during a refresh, streams).
 
 use std::collections::{HashSet, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -753,44 +752,64 @@ fn display(path: &[u16]) -> String {
     }
 }
 
-/// Set of file ids split into shards, so workers rarely wait for each other.
+/// Files seen so far. An id is a position in the file table of the volume and a
+/// number that changes whenever that position gets a new file. Positions are
+/// used without big gaps, so a plain table is far smaller than a set.
 struct SeenFiles {
-    shards: [Mutex<HashSet<u64, BuildHasherDefault<IdHasher>>>; 64],
+    pages: Vec<OnceLock<Box<[AtomicU16]>>>,
+    /// Ids that do not fit in the table. None are known to exist.
+    others: Mutex<HashSet<u64>>,
 }
 
 impl Default for SeenFiles {
     fn default() -> Self {
-        Self { shards: std::array::from_fn(|_| Mutex::default()) }
+        let pages = (0..Self::PAGES).map(|_| OnceLock::new()).collect();
+        Self { pages, others: Mutex::default() }
     }
 }
 
 impl SeenFiles {
+    const PAGE: usize = 1 << 16;
+    /// Enough for the 2^32 files that NTFS allows.
+    const PAGES: usize = 1 << 16;
+
     /// Returns false if the file was already there.
     fn insert(&self, id: u64) -> bool {
-        self.shards[id as usize % 64].lock().unwrap().insert(id)
+        let position = (id & 0xFFFF_FFFF_FFFF) as usize;
+        let number = (id >> 48) as u16;
+        // Zero stands for a position not seen yet.
+        let page = self.pages.get(position / Self::PAGE).filter(|_| number != 0);
+        let Some(page) = page else {
+            return self.others.lock().unwrap().insert(id);
+        };
+        let page = page.get_or_init(|| (0..Self::PAGE).map(|_| AtomicU16::new(0)).collect());
+        page[position % Self::PAGE].swap(number, Ordering::Relaxed) != number
     }
 
     fn clear(&self) {
-        for shard in &self.shards {
-            shard.lock().unwrap().clear();
+        for number in self.pages.iter().filter_map(OnceLock::get).flatten() {
+            number.store(0, Ordering::Relaxed);
         }
+        self.others.lock().unwrap().clear();
     }
 }
 
-/// File ids are mostly sequential record numbers; one multiply spreads them well.
-#[derive(Default)]
-struct IdHasher(u64);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Hasher for IdHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only used for u64 keys");
-    }
-
-    fn write_u64(&mut self, id: u64) {
-        self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(32);
+    #[test]
+    fn files_are_seen_once() {
+        let seen = SeenFiles::default();
+        let id = |number: u64, position: u64| number << 48 | position;
+        // The last two do not fit in the table.
+        for id in [id(1, 0), id(3, 70_000), id(9, u32::MAX as u64), id(0, 5), id(2, 1 << 40)] {
+            assert!(seen.insert(id));
+            assert!(!seen.insert(id));
+        }
+        // Another file took the place of a deleted one.
+        assert!(seen.insert(id(4, 70_000)));
+        seen.clear();
+        assert!(seen.insert(id(1, 0)) && seen.insert(id(0, 5)));
     }
 }
