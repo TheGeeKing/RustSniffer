@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
-    self, Context, Event, Key, Modifiers, PointerButton, Rect, RichText, Ui, UserAttentionType,
-    ViewportCommand, pos2, vec2,
+    self, Context, Event, Key, Modifiers, PointerButton, Pos2, Rect, RichText, Ui,
+    UserAttentionType, ViewportBuilder, ViewportCommand, ViewportId, pos2, vec2,
 };
 use rustsniffer::config::Config;
 use rustsniffer::format;
@@ -20,8 +20,9 @@ use crate::report::{self, Job, ReportWindow};
 use crate::settings::SettingsWindow;
 use crate::shell::{self, Choice};
 use crate::start::Start;
+use crate::tabs::{self, Tab};
 use crate::task::{Task, poll};
-use crate::view::{Settings, View, filter_help};
+use crate::view::{OwnWindow, Settings, View, filter_help};
 
 const SPACE_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -43,6 +44,7 @@ struct OpenMenu {
 pub struct App {
     views: Vec<View>,
     next_id: u64,
+    /// Front tab of the main window.
     active: u64,
     tiled: bool,
     opening: Vec<Opening>,
@@ -54,6 +56,8 @@ pub struct App {
     start_open: bool,
     settings: Option<SettingsWindow>,
     report: Option<ReportWindow>,
+    /// View whose own window shows the export dialog, if not the main window.
+    report_in: Option<u64>,
     menu: Option<OpenMenu>,
     log: Vec<(SystemTime, String)>,
     log_open: bool,
@@ -68,6 +72,7 @@ pub struct App {
     /// Report being written for a command line export.
     job: Option<Job>,
     space_checked: Instant,
+    icon: Arc<egui::IconData>,
 }
 
 impl App {
@@ -98,6 +103,7 @@ impl App {
             start_open: false,
             settings: None,
             report: None,
+            report_in: None,
             menu: None,
             log: Vec::new(),
             log_open: false,
@@ -109,6 +115,7 @@ impl App {
             autoclose: false,
             job: None,
             space_checked: Instant::now(),
+            icon: Arc::new(crate::icon()),
         };
         match commands {
             Ok(commands) => {
@@ -199,7 +206,7 @@ impl App {
                     };
                     let (scan, base) = known.unwrap_or_else(|| {
                         let ctx = ctx.clone();
-                        scan.on_change(move || ctx.request_repaint());
+                        scan.on_change(move || ctx.request_repaint_of(ViewportId::ROOT));
                         (Arc::new(scan), rustsniffer::tree::ROOT)
                     });
                     self.add_view(scan, base, opening.request);
@@ -212,20 +219,70 @@ impl App {
         }
     }
 
-    fn active_view(&mut self) -> Option<&mut View> {
-        let index = self.views.iter().position(|view| view.id == self.active);
-        self.views.get_mut(index.unwrap_or(0))
+    fn view(&mut self, id: u64) -> Option<&mut View> {
+        self.views.iter_mut().find(|view| view.id == id)
+    }
+
+    /// Ids of the views in the main window, in tab order.
+    fn docked(&self) -> Vec<u64> {
+        self.views.iter().filter(|view| view.window.is_none()).map(|view| view.id).collect()
+    }
+
+    /// Makes sure that the front tab is one of the main window. `index` is
+    /// where the last one was.
+    fn fix_active(&mut self, index: usize) {
+        let docked = self.docked();
+        if !docked.contains(&self.active) {
+            let next = index.min(docked.len().saturating_sub(1));
+            self.active = docked.get(next).copied().unwrap_or(0);
+        }
     }
 
     fn close_view(&mut self, id: u64) {
-        let index = self.views.iter().position(|view| view.id == id);
-        if let Some(index) = index {
-            self.views.remove(index);
-            if self.active == id {
-                let next = index.min(self.views.len().saturating_sub(1));
-                self.active = self.views.get(next).map_or(0, |view| view.id);
-            }
+        let index = self.docked().iter().position(|&docked| docked == id);
+        self.views.retain(|view| view.id != id);
+        if self.report_in == Some(id) {
+            self.report = None;
+            self.report_in = None;
         }
+        self.fix_active(index.unwrap_or(0));
+    }
+
+    /// Moves a view to a window of its own.
+    fn detach(&mut self, id: u64, position: Option<Pos2>) {
+        let index = self.docked().iter().position(|&docked| docked == id);
+        if let Some(view) = self.view(id) {
+            view.window = Some(OwnWindow { position });
+        }
+        self.fix_active(index.unwrap_or(0));
+    }
+
+    /// Moves a view back to the main window.
+    fn dock(&mut self, ctx: &Context, id: u64) {
+        if let Some(view) = self.view(id) {
+            view.window = None;
+            self.active = id;
+            if self.report_in == Some(id) {
+                self.report_in = None;
+            }
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+        }
+    }
+
+    fn open_start(&mut self, ctx: &Context) {
+        self.start.refresh(ctx);
+        // Without tabs, the main window shows it anyway.
+        self.start_open = !self.docked().is_empty();
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    }
+
+    fn open_report(&mut self, id: u64) {
+        let Some(view) = self.view(id) else {
+            return;
+        };
+        let report = ReportWindow::new(view);
+        self.report_in = view.window.map(|_| id);
+        self.report = Some(report);
     }
 
     fn accept_drops(&mut self, ctx: &Context) {
@@ -239,7 +296,8 @@ impl App {
         }
     }
 
-    fn handle_keys(&mut self, ctx: &Context) {
+    /// Handles keys pressed in the window of a view.
+    fn handle_keys(&mut self, ctx: &Context, id: u64) {
         const CTRL: Modifiers = Modifiers::COMMAND;
         const KEYS: [Shortcut; 9] = [
             (CTRL, Key::ArrowUp, View::go_up),
@@ -254,17 +312,14 @@ impl App {
         ];
         let typing = ctx.egui_wants_keyboard_input();
         if ctx.input_mut(|i| i.consume_key(CTRL, Key::N)) {
-            self.start.refresh(ctx);
-            self.start_open = !self.views.is_empty();
+            self.open_start(ctx);
         }
         if self.start_open && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.start_open = false;
         }
         let close = ctx.input_mut(|i| i.consume_key(CTRL, Key::W));
-        if ctx.input_mut(|i| i.consume_key(CTRL, Key::Tab)) && !self.views.is_empty() {
-            let index = self.views.iter().position(|view| view.id == self.active);
-            self.active = self.views[index.map_or(0, |i| (i + 1) % self.views.len())].id;
-        }
+        let (next, move_view) =
+            ctx.input_mut(|i| (i.consume_key(CTRL, Key::Tab), i.consume_key(CTRL, Key::M)));
         let digit = ctx.input(|i| pressed_digit(&i.events, !typing));
         let commands: Vec<fn(&mut View)> = ctx.input_mut(|i| {
             let mut commands: Vec<fn(&mut View)> = Vec::new();
@@ -282,9 +337,10 @@ impl App {
             }
             commands
         });
-        let Some(view) = self.active_view() else {
+        let Some(view) = self.view(id) else {
             return;
         };
+        let is_docked = view.window.is_none();
         // Run here because scans must not be locked while the input is.
         for command in commands {
             command(view);
@@ -294,8 +350,17 @@ impl App {
             Some(tag) => view.toggle_tag(tag),
             None => {}
         }
+        if next && is_docked {
+            let docked = self.docked();
+            let index = docked.iter().position(|&docked| docked == id).unwrap_or(0);
+            self.active = docked[(index + 1) % docked.len()];
+        }
+        if move_view && is_docked {
+            self.detach(id, None);
+        } else if move_view {
+            self.dock(ctx, id);
+        }
         if close {
-            let id = view.id;
             self.close_view(id);
         }
     }
@@ -305,13 +370,12 @@ impl App {
             ui.menu_button("File", |ui| {
                 if ui.button("New view...  (Ctrl+N)").clicked() {
                     ui.close();
-                    self.start.refresh(ui.ctx());
-                    self.start_open = !self.views.is_empty();
+                    self.open_start(ui.ctx());
                 }
-                let has_view = !self.views.is_empty();
+                let has_view = !self.docked().is_empty();
                 if ui.add_enabled(has_view, egui::Button::new("Export...")).clicked() {
                     ui.close();
-                    self.report = self.active_view().map(|view| ReportWindow::new(view));
+                    self.open_report(self.active);
                 }
                 if ui.add_enabled(has_view, egui::Button::new("Close view  (Ctrl+W)")).clicked() {
                     ui.close();
@@ -328,7 +392,21 @@ impl App {
                 }
             });
             ui.menu_button("Window", |ui| {
-                ui.checkbox(&mut self.tiled, "Show all views side by side");
+                let has_view = !self.docked().is_empty();
+                let detach = egui::Button::new("Move tab to its own window  (Ctrl+M)");
+                if ui.add_enabled(has_view, detach).clicked() {
+                    ui.close();
+                    self.detach(self.active, None);
+                }
+                let detached: Vec<u64> =
+                    self.views.iter().filter(|v| v.window.is_some()).map(|v| v.id).collect();
+                let gather = egui::Button::new("Bring all windows back as tabs");
+                if ui.add_enabled(!detached.is_empty(), gather).clicked() {
+                    ui.close();
+                    detached.into_iter().for_each(|id| self.dock(ui.ctx(), id));
+                }
+                ui.separator();
+                ui.checkbox(&mut self.tiled, "Show all tabs side by side");
                 ui.checkbox(&mut self.log_open, "Log");
             });
             ui.menu_button("Help", |ui| {
@@ -336,83 +414,160 @@ impl App {
                 self.keys_help_open |= ui.button("Keyboard and mouse").clicked();
                 self.command_help_open |= ui.button("Command line").clicked();
             });
-            ui.separator();
-
-            let mut closed = None;
-            egui::ScrollArea::horizontal().show(ui, |ui| {
-                for view in &self.views {
-                    let response =
-                        ui.selectable_value(&mut self.active, view.id, short(&view.title()));
-                    let close = ui.small_button("✖").on_hover_text("Close (Ctrl+W)");
-                    if close.clicked() || response.middle_clicked() {
-                        closed = Some(view.id);
-                    }
-                }
-                if !self.opening.is_empty() {
-                    ui.spinner();
-                }
-            });
-            if let Some(id) = closed {
-                self.close_view(id);
+            if !self.opening.is_empty() {
+                ui.separator();
+                ui.spinner();
+                ui.weak("Opening...");
             }
         });
     }
 
-    fn show_views(&mut self, ui: &mut Ui) {
+    fn tab_strip(&mut self, ui: &mut Ui) {
+        let tabs: Vec<Tab> = self
+            .views
+            .iter()
+            .filter(|view| view.window.is_none())
+            .map(|view| Tab {
+                id: view.id,
+                icon: view.icon(),
+                title: view.short_title(),
+                hint: view.title(),
+                activity: view.activity(),
+            })
+            .collect();
+        match tabs::show(ui, &tabs, self.active) {
+            None => return,
+            Some(tabs::Action::New) => self.open_start(ui.ctx()),
+            Some(tabs::Action::Select(id)) => self.active = id,
+            Some(tabs::Action::Close(id)) => self.close_view(id),
+            Some(tabs::Action::CloseOthers(id)) => {
+                let others = tabs.iter().map(|tab| tab.id).filter(|&other| other != id);
+                others.for_each(|other| self.close_view(other));
+            }
+            Some(tabs::Action::Move(id, to)) => self.move_tab(id, to),
+            Some(tabs::Action::Detach(id, position)) => self.detach(id, position),
+        }
+        ui.ctx().request_repaint();
+    }
+
+    /// Moves a tab to a position among the tabs.
+    fn move_tab(&mut self, id: u64, to: usize) {
+        let target = self.docked().get(to).copied();
+        let index = |id| self.views.iter().position(|view| view.id == id);
+        if let Some(target) = target
+            && let (Some(from), Some(to)) = (index(id), index(target))
+        {
+            let view = self.views.remove(from);
+            self.views.insert(to, view);
+        }
+    }
+
+    /// Shows the views that have windows of their own.
+    fn own_windows(&mut self, ctx: &Context) {
+        let windows: Vec<(u64, OwnWindow, String)> = self
+            .views
+            .iter()
+            .filter_map(|view| Some((view.id, view.window?, view.title())))
+            .collect();
+        for (id, window, title) in windows {
+            let mut builder = ViewportBuilder::default()
+                .with_title(format!("{title} - RustSniffer"))
+                .with_icon(Arc::clone(&self.icon))
+                .with_inner_size([1000.0, 720.0])
+                .with_min_inner_size([420.0, 300.0]);
+            if let Some(position) = window.position {
+                builder = builder.with_position(position);
+            }
+            let viewport = ViewportId::from_hash_of(("view", id));
+            ctx.show_viewport_immediate(viewport, builder, |ui, _| self.own_window(ui, id));
+        }
+    }
+
+    fn own_window(&mut self, ui: &mut Ui, id: u64) {
+        let ctx = ui.ctx().clone();
+        self.accept_drops(&ctx);
+        self.handle_keys(&ctx, id);
+        egui::Panel::top(egui::Id::unique(("window bar", id))).show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                let hint = "Show this view as a tab of the main window (Ctrl+M)";
+                if ui.button("Back to tabs").on_hover_text(hint).clicked() {
+                    self.dock(&ctx, id);
+                }
+                if ui.button("Export...").clicked() {
+                    self.open_report(id);
+                }
+                if ui.button("New view...").on_hover_text("Ctrl+N").clicked() {
+                    self.open_start(&ctx);
+                }
+            });
+        });
+        let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
+        egui::CentralPanel::no_frame().frame(frame).show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            self.show_view(ui, id, rect);
+        });
+        if self.report_in == Some(id) {
+            self.report_window(&ctx);
+        }
+        let is_window = ctx.viewport_id() != ViewportId::ROOT;
+        if is_window && ctx.input(|i| i.viewport().close_requested()) {
+            self.close_view(id);
+            ctx.request_repaint();
+        }
+    }
+
+    /// Shows the front tab, or all tabs side by side.
+    fn show_tabs(&mut self, ui: &mut Ui) {
         let area = ui.available_rect_before_wrap();
-        let shown: Vec<usize> = if self.tiled {
-            (0..self.views.len()).collect()
-        } else {
-            let active = self.views.iter().position(|view| view.id == self.active);
-            vec![active.unwrap_or(0)]
-        };
+        let shown = if self.tiled { self.docked() } else { vec![self.active] };
         let columns = (shown.len() as f32).sqrt().ceil() as usize;
         let rows = shown.len().div_ceil(columns);
         let cell = vec2(area.width() / columns as f32, area.height() / rows as f32);
-        let mut opened = None;
-        for (place, &index) in shown.iter().enumerate() {
+        for (place, &id) in shown.iter().enumerate() {
             let corner = vec2((place % columns) as f32 * cell.x, (place / columns) as f32 * cell.y);
-            let mut rect = Rect::from_min_size(area.min + corner, cell);
-            if shown.len() > 1 {
-                rect = rect.shrink(2.0);
-                let pressed = ui.input(|i| i.pointer.any_pressed());
-                if pressed && ui.rect_contains_pointer(rect) {
-                    self.active = self.views[index].id;
-                }
+            let rect = Rect::from_min_size(area.min + corner, cell);
+            if shown.len() == 1 {
+                self.show_view(ui, id, rect);
+                continue;
             }
-            let view = &mut self.views[index];
-            let settings = Settings {
-                config: &self.config,
-                revision: self.config_revision,
-                classes: &self.classes,
-            };
-            let builder = egui::UiBuilder::new().max_rect(rect).id_salt(view.id);
-            let action = ui.scope_builder(builder, |ui| {
-                ui.set_clip_rect(rect);
-                view.show(ui, settings)
-            });
-            match action.inner {
-                Some(Action::Zoom(node)) => {
-                    // The box around everything leads back out.
-                    if node == view.root {
-                        view.go_up();
-                    } else {
-                        view.zoom_to(node);
-                    }
-                    ui.ctx().request_repaint();
-                }
-                Some(Action::Menu(node)) => opened = Some((view.id, node)),
-                None => {}
+            let rect = rect.shrink(2.0);
+            if ui.input(|i| i.pointer.any_pressed()) && ui.rect_contains_pointer(rect) {
+                self.active = id;
             }
-            if shown.len() > 1 && view.id == self.active {
+            self.show_view(ui, id, rect);
+            if id == self.active {
                 let stroke = ui.visuals().selection.stroke;
                 ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Outside);
             }
         }
-        if let Some((id, node)) = opened
-            && self.menu.is_none()
-        {
-            self.open_menu(ui.ctx(), id, node);
+    }
+
+    fn show_view(&mut self, ui: &mut Ui, id: u64, rect: Rect) {
+        let Some(view) = self.views.iter_mut().find(|view| view.id == id) else {
+            return;
+        };
+        let settings = Settings {
+            config: &self.config,
+            revision: self.config_revision,
+            classes: &self.classes,
+        };
+        let builder = egui::UiBuilder::new().max_rect(rect).id_salt(id);
+        let action = ui.scope_builder(builder, |ui| {
+            ui.set_clip_rect(rect);
+            view.show(ui, settings)
+        });
+        match action.inner {
+            Some(Action::Zoom(node)) => {
+                // The box around everything leads back out.
+                if node == view.root {
+                    view.go_up();
+                } else {
+                    view.zoom_to(node);
+                }
+                ui.ctx().request_repaint();
+            }
+            Some(Action::Menu(node)) if self.menu.is_none() => self.open_menu(ui.ctx(), id, node),
+            _ => {}
         }
     }
 
@@ -524,16 +679,8 @@ impl App {
         if !open {
             self.settings = None;
         }
-        open = true;
-        if let Some(report) = &mut self.report {
-            egui::Window::new("Export")
-                .open(&mut open)
-                .default_pos([120.0, 110.0])
-                .default_width(620.0)
-                .show(ctx, |ui| report.show(ui, &mut self.config));
-        }
-        if !open {
-            self.report = None;
+        if self.report_in.is_none() {
+            self.report_window(ctx);
         }
 
         egui::Window::new("Filters").open(&mut self.filter_help_open).show(ctx, |ui| {
@@ -548,6 +695,20 @@ impl App {
             .default_width(620.0)
             .show(ctx, |ui| ui.monospace(cli::HELP));
         self.log_window(ctx);
+    }
+
+    fn report_window(&mut self, ctx: &Context) {
+        let mut open = true;
+        if let Some(report) = &mut self.report {
+            egui::Window::new("Export")
+                .open(&mut open)
+                .default_pos([120.0, 110.0])
+                .default_width(620.0)
+                .show(ctx, |ui| report.show(ui, &mut self.config));
+        }
+        if !open {
+            self.report = None;
+        }
     }
 
     fn log_total(&self) -> u64 {
@@ -630,38 +791,54 @@ impl App {
 }
 
 impl App {
-    fn show(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        self.poll_opening(&ctx);
-        self.poll_menu(&ctx);
-        self.accept_drops(&ctx);
-        self.handle_keys(&ctx);
-        self.run_outputs(&ctx);
+    /// Work that must go on while all windows are minimized.
+    fn background(&mut self, ctx: &Context) {
+        self.poll_opening(ctx);
+        self.run_outputs(ctx);
         if self.space_checked.elapsed() > SPACE_INTERVAL {
             self.space_checked = Instant::now();
             self.scans().for_each(|scan| scan.refresh_space());
         }
         let ended = self.views.iter_mut().filter_map(|v| v.scan_ended().then_some(())).count() > 0;
-        if ended && self.config.flash_when_done && !ctx.input(|i| i.focused) {
+        let is_focused =
+            ctx.input(|i| i.raw.viewports.values().any(|window| window.focused == Some(true)));
+        if ended && self.config.flash_when_done && !is_focused {
             let flash = UserAttentionType::Informational;
-            ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(flash));
+            let command = ViewportCommand::RequestUserAttention(flash);
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, command);
         }
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll_menu(&ctx);
+        self.accept_drops(&ctx);
+        self.handle_keys(&ctx, self.active);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            if self.views.is_empty() {
+        let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
+        egui::CentralPanel::no_frame().frame(frame).show(ui, |ui| {
+            if self.docked().is_empty() {
                 let requests = start_screen(ui, &mut self.start);
                 requests.into_iter().for_each(|request| self.open(&ctx, request));
-            } else {
-                self.show_views(ui);
+                return;
+            }
+            self.tab_strip(ui);
+            if !self.docked().is_empty() {
+                self.show_tabs(ui);
             }
         });
         self.windows(&ctx);
+        self.own_windows(&ctx);
         self.save_config(&ctx);
     }
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.background(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
@@ -702,7 +879,9 @@ fn keys_help(ui: &mut Ui) {
             ("Ctrl+U", "Unknown space"),
             ("F5", "Scan again, or stop"),
             ("Ctrl+N", "New view"),
-            ("Ctrl+Tab", "Next view"),
+            ("Ctrl+Tab", "Next tab"),
+            ("Ctrl+M", "Move to its own window, or back to the tabs"),
+            ("Drag a tab", "Reorder, or drop it off the strip for its own window"),
             ("Ctrl+W", "Close view"),
         ] {
             ui.label(RichText::new(key).strong());
@@ -715,17 +894,6 @@ fn keys_help(ui: &mut Ui) {
 fn line((time, text): &(SystemTime, String)) -> String {
     let seconds = time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     format!("{}  {text}", format::time(seconds as u32, "%H:%M:%S"))
-}
-
-/// Keeps the end of a long title, which says more than the start.
-fn short(title: &str) -> String {
-    const MAX: usize = 32;
-    let length = title.chars().count();
-    if length <= MAX {
-        return title.to_owned();
-    }
-    let end: String = title.chars().skip(length - MAX + 1).collect();
-    format!("…{end}")
 }
 
 /// Digit pressed with Ctrl, or alone if `plain` is set. Uses the position of
@@ -786,13 +954,6 @@ mod tests {
         assert_eq!(pressed_digit(&ctrl, false), Some(4));
     }
 
-    #[test]
-    fn long_titles_keep_their_end() {
-        assert_eq!(short("abc"), "abc");
-        let title = short(&"x".repeat(100));
-        assert_eq!(title.chars().count(), 32);
-    }
-
     struct Harness {
         ctx: Context,
         app: App,
@@ -818,7 +979,10 @@ mod tests {
                 ..Default::default()
             };
             let app = &mut self.app;
-            let mut output = self.ctx.run_ui(input, |ui| app.show(ui));
+            let mut output = self.ctx.run_ui(input, |ui| {
+                app.background(ui.ctx());
+                app.show(ui);
+            });
             output.textures_delta.clear();
             self.text.clear();
             for clipped in &output.shapes {
@@ -915,6 +1079,47 @@ mod tests {
         assert_eq!(h.app.views[0].detail, detail - 1);
         h.key(Key::W, Modifiers::COMMAND);
         assert_eq!(h.app.views.len(), 1);
+    }
+
+    #[test]
+    fn tabs_reorder_and_move_to_windows() {
+        let dir = TempDir::new("tabs");
+        let mut h = Harness::new(&["scan", &dir.path("")]);
+        h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
+        let ctx = h.ctx.clone();
+        for name in ["music", ""] {
+            h.app.open(&ctx, Request::new(Source::Folder(dir.path(name))));
+        }
+        (0..60).for_each(|_| h.frame(vec![]));
+        assert_eq!((h.app.docked(), h.app.active), (vec![1, 2, 3], 3));
+
+        let tab =
+            |h: &Harness, id| h.ctx.read_response(egui::Id::unique(("tab", id))).unwrap().rect;
+        let drag = |h: &mut Harness, from: Pos2, to: Pos2| {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+            h.frame(vec![Event::PointerMoved(from)]);
+            h.frame(vec![Event::PointerButton { pos: from, button, pressed: true, modifiers }]);
+            for step in 1..=10 {
+                h.frame(vec![Event::PointerMoved(from.lerp(to, step as f32 / 10.0))]);
+            }
+            h.frame(vec![Event::PointerButton { pos: to, button, pressed: false, modifiers }]);
+            h.frame(vec![]);
+        };
+        let (first, third) = (tab(&h, 1).center(), tab(&h, 3).center());
+        drag(&mut h, first, third);
+        assert_eq!((h.app.docked(), h.app.active), (vec![2, 3, 1], 1));
+
+        let from = tab(&h, 2).center();
+        drag(&mut h, from, from + vec2(0.0, 300.0));
+        assert_eq!((h.app.docked(), h.app.active), (vec![3, 1], 3));
+        assert!(h.shows("Back to tabs"));
+
+        h.key(Key::M, Modifiers::COMMAND);
+        assert_eq!(h.app.docked().len(), 1);
+        h.app.dock(&ctx, 2);
+        assert_eq!((h.app.docked().len(), h.app.active), (2, 2));
+        h.app.close_view(2);
+        assert_eq!((h.app.docked().len(), h.app.views.len()), (1, 2));
     }
 
     #[test]

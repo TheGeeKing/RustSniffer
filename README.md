@@ -12,7 +12,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 - Shows results while scanning, and follows changes on disk afterwards. Changed elements blink.
 - Filters by name, folder, size, age, attributes, file type and color tag
 - Free space, always in the bottom right corner, and space that was not scanned or not accessible
-- Several views, as tabs or side by side. Views on the same drive share one scan.
+- Several views, as tabs, side by side or in windows of their own. Views on the same drive share one scan.
 - The Explorer context menu on any element
 - Snapshots of a scan to open later, and lists written by `du -a`
 - Text reports with editable templates and a preview
@@ -33,6 +33,8 @@ cargo run --release -- C:\Windows    # scan a folder right away
 | Ctrl+T, Ctrl+F, Ctrl+U | File type colors, free space, unknown space |
 | F5 | Scan again, or stop |
 | Ctrl+N, Ctrl+Tab, Ctrl+W | New, next and close view |
+| Ctrl+M | Move the view to its own window, or back to the tabs |
+| Drag a tab | Reorder it, or drop it off the strip to give it its own window |
 
 You can also drop folders and snapshots on the window.
 

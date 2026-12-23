@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Key, Layout, ProgressBar, RichText, TextEdit, Ui};
+use eframe::egui::{self, Align, Color32, Key, Layout, Pos2, ProgressBar, RichText, TextEdit, Ui};
 use rustsniffer::config::{Config, Style};
 use rustsniffer::filter::{Filter, Filtered, TAG_NAMES};
 use rustsniffer::format::{bytes, count};
@@ -13,6 +13,7 @@ use rustsniffer::tree::{NodeId, ROOT, SizeMode};
 
 use crate::cli::Output;
 use crate::map::{Action, Input, Map};
+use crate::tabs::Activity;
 
 pub const MAX_DETAIL: u16 = 50;
 /// Time spent on filtering in each frame.
@@ -24,6 +25,8 @@ const IDLE_INTERVAL: Duration = Duration::from_millis(400);
 pub struct View {
     pub id: u64,
     pub scan: Arc<Scan>,
+    /// Set while the view has a window of its own.
+    pub window: Option<OwnWindow>,
     /// Folder the view was opened on, which may be inside a larger scan.
     pub base: NodeId,
     /// Folder that fills the view.
@@ -52,6 +55,13 @@ pub struct View {
     was_scanning: bool,
 }
 
+/// Where a window of a single view opens.
+#[derive(Clone, Copy, Default)]
+pub struct OwnWindow {
+    /// Position on the screen, or `None` to let Windows choose.
+    pub position: Option<Pos2>,
+}
+
 /// Settings shared by all views.
 #[derive(Clone, Copy)]
 pub struct Settings<'a> {
@@ -65,6 +75,7 @@ impl View {
         Self {
             id,
             scan,
+            window: None,
             base,
             root: base,
             back: Vec::new(),
@@ -94,6 +105,42 @@ impl View {
             return format!("[{}] {}", name.to_string_lossy(), self.scan.tree().path(self.base));
         }
         self.scan.tree().path(self.base)
+    }
+
+    /// Name of the folder without its path, for tabs.
+    pub fn short_title(&self) -> String {
+        if self.base != ROOT {
+            return self.scan.tree().name(self.base).to_owned();
+        }
+        match self.scan.path.file_name() {
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => self.scan.path.display().to_string(),
+        }
+    }
+
+    pub fn icon(&self) -> &'static str {
+        if self.scan.is_snapshot {
+            "📷"
+        } else if self.base == ROOT && self.scan.space().is_some() {
+            "💾"
+        } else {
+            "📁"
+        }
+    }
+
+    pub fn activity(&self) -> Activity {
+        if self.scan.is_running(Pass::Full) {
+            let Some(space) = self.scan.space() else {
+                return Activity::Busy;
+            };
+            let scanned = self.scan.tree().node(ROOT).size(SizeMode::OnDisk);
+            let used = space.total.saturating_sub(space.free).max(1);
+            Activity::Progress((scanned as f32 / used as f32).min(1.0))
+        } else if self.scan.is_running(Pass::Folder) {
+            Activity::Busy
+        } else {
+            Activity::Idle
+        }
     }
 
     pub fn zoom_to(&mut self, id: NodeId) {
@@ -457,22 +504,18 @@ impl View {
         };
         if let Some(value) = filtering {
             bar(ui, value, format!("Filtering {:.0}%", value * 100.0));
-        } else if self.scan.is_running(Pass::Full) {
-            let scanned = self.scan.tree().node(ROOT).size(SizeMode::OnDisk);
-            match self.scan.space() {
-                Some(space) => {
-                    let used = space.total.saturating_sub(space.free).max(1);
-                    let value = (scanned as f32 / used as f32).min(1.0);
-                    bar(ui, value, format!("Scanning {:.0}%", value * 100.0));
-                }
-                None => {
-                    ui.label("Scanning...");
-                    ui.spinner();
-                }
+            return;
+        }
+        match self.activity() {
+            Activity::Idle => {}
+            Activity::Progress(value) => {
+                bar(ui, value, format!("Scanning {:.0}%", value * 100.0));
             }
-        } else if self.scan.is_running(Pass::Folder) {
-            ui.label("Scanning folder...");
-            ui.spinner();
+            Activity::Busy => {
+                let folder = !self.scan.is_running(Pass::Full);
+                ui.label(if folder { "Scanning folder..." } else { "Scanning..." });
+                ui.spinner();
+            }
         }
     }
 
