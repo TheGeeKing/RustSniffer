@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rustsniffer::scan::Scan;
+use std::time::{Duration, Instant};
+
+use rustsniffer::scan::{Options, Pass, Scan};
 use rustsniffer::tree::{NodeId, ROOT, SizeMode, Tree, flags};
 
 struct TempDir(PathBuf);
@@ -22,7 +24,7 @@ impl Drop for TempDir {
 }
 
 fn scan(path: &Path) -> Scan {
-    let scan = Scan::start(path).unwrap();
+    let scan = Scan::start(path, Options { watch: false, ..Default::default() }).unwrap();
     scan.wait();
     scan
 }
@@ -62,11 +64,7 @@ fn totals_roll_up_to_every_ancestor() {
 fn reads_directories_larger_than_one_buffer() {
     let dir = TempDir::new("large");
     for i in 0..2000 {
-        fs::write(
-            dir.0.join(format!("file-with-a-fairly-long-name-{i:05}")),
-            b"x",
-        )
-        .unwrap();
+        fs::write(dir.0.join(format!("file-with-a-fairly-long-name-{i:05}")), b"x").unwrap();
     }
     let scan = scan(&dir.0);
     let tree = scan.tree();
@@ -119,11 +117,103 @@ fn junctions_are_listed_but_not_followed() {
     let tree = scan.tree();
     let link = tree.node(find(&tree, "loop"));
     assert_ne!(link.flags & flags::LINK, 0);
-    assert!(link.children().is_empty());
+    assert_eq!(tree.children(find(&tree, "loop")).count(), 0);
     assert_eq!(tree.node(ROOT).size(SizeMode::Logical), 7000);
 }
 
 #[test]
 fn missing_root_is_an_error() {
-    assert!(Scan::start(Path::new(r"C:\rustsniffer-does-not-exist")).is_err());
+    assert!(Scan::start(Path::new(r"C:\rustsniffer-does-not-exist"), Options::default()).is_err());
+}
+
+fn size(scan: &Scan, path: &str) -> Option<u64> {
+    let tree = scan.tree();
+    tree.find(path).map(|id| tree.node(id).size(SizeMode::Logical))
+}
+
+/// Waits for a condition that depends on change notifications.
+fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn rescans_pick_up_changes_and_keep_hard_links_right() {
+    let dir = TempDir::new("rescan");
+    fs::create_dir(dir.0.join("sub")).unwrap();
+    fs::write(dir.0.join("sub/one"), vec![1; 50_000]).unwrap();
+    fs::hard_link(dir.0.join("sub/one"), dir.0.join("sub/two")).unwrap();
+    fs::write(dir.0.join("sub/old"), vec![1; 10]).unwrap();
+    let scan = scan(&dir.0);
+    assert_eq!(size(&scan, ""), Some(50_010));
+
+    fs::remove_file(dir.0.join("sub/old")).unwrap();
+    fs::write(dir.0.join("sub/new"), vec![1; 300]).unwrap();
+    let sub = scan.tree().find("sub").unwrap();
+    scan.rescan_folder(sub);
+    eventually("folder rescan", || !scan.is_running(Pass::Folder));
+    assert_eq!(size(&scan, ""), Some(50_300));
+    assert_eq!(size(&scan, "sub/old".replace('/', "\\").as_str()), None);
+
+    scan.rescan();
+    scan.wait();
+    assert_eq!(size(&scan, ""), Some(50_300));
+    assert_eq!(scan.tree().find("sub"), Some(sub));
+}
+
+#[test]
+fn live_changes_show_up() {
+    let dir = TempDir::new("live");
+    fs::write(dir.0.join("a"), vec![1; 100]).unwrap();
+    let scan = Scan::start(&dir.0, Options::default()).unwrap();
+    scan.wait();
+    assert!(scan.is_watching());
+
+    fs::write(dir.0.join("a"), vec![1; 250]).unwrap();
+    eventually("modify", || size(&scan, "a") == Some(250));
+
+    // A folder moved in reports only itself, not what it contains.
+    let outside = TempDir::new("live-outside");
+    fs::create_dir_all(outside.0.join("moved/deep")).unwrap();
+    fs::write(outside.0.join("moved/deep/b"), vec![1; 1000]).unwrap();
+    fs::rename(outside.0.join("moved"), dir.0.join("moved")).unwrap();
+    eventually("move in", || size(&scan, "moved") == Some(1000));
+
+    fs::rename(dir.0.join("a"), dir.0.join("renamed")).unwrap();
+    eventually("rename", || size(&scan, "a").is_none() && size(&scan, "renamed") == Some(250));
+
+    fs::remove_dir_all(dir.0.join("moved")).unwrap();
+    eventually("delete", || size(&scan, "") == Some(250));
+    assert_eq!(scan.tree().node(ROOT).files, 1);
+}
+
+#[test]
+fn streams_are_listed_when_asked() {
+    let dir = TempDir::new("streams");
+    fs::write(dir.0.join("file"), vec![1; 10]).unwrap();
+    fs::write(dir.0.join("file:hidden"), vec![1; 5000]).unwrap();
+    assert_eq!(size(&scan(&dir.0), ""), Some(10));
+
+    let scan = Scan::start(&dir.0, Options { streams: true, ..Default::default() }).unwrap();
+    scan.wait();
+    assert_eq!(size(&scan, "file:hidden"), Some(5000));
+    fs::remove_file(dir.0.join("file")).unwrap();
+    eventually("stream removal", || size(&scan, "") == Some(0));
+}
+
+#[test]
+fn stopping_ends_the_pass() {
+    let scan =
+        Scan::start(Path::new(r"C:\Windows"), Options { watch: false, ..Default::default() })
+            .unwrap();
+    scan.stop(Pass::Full);
+    scan.wait();
+    assert!(!scan.is_running(Pass::Full));
+    std::thread::sleep(Duration::from_millis(100));
+    let revision = scan.tree().revision;
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(scan.tree().revision, revision);
 }

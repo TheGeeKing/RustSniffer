@@ -2762,6 +2762,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "rfd",
+ "serde",
  "windows-sys 0.101.0",
 ]
 

@@ -16,33 +16,43 @@ impl Rect {
 
 /// Splits `bounds` into one rectangle per size and appends them to `out`.
 ///
-/// `sizes` must be in descending order. `total` may be larger than their sum;
-/// the difference stays empty, which lets callers drop items too small to see.
-pub fn squarify(sizes: &[u64], total: u64, bounds: Rect, out: &mut Vec<Rect>) {
+/// Descending sizes give the best shapes, but any order works. `total` may be
+/// larger than the sum of `sizes`; the difference stays empty, which lets
+/// callers drop items too small to see. `proportion` is the preferred width of
+/// a rectangle relative to its height.
+pub fn squarify(sizes: &[u64], total: u64, proportion: f32, bounds: Rect, out: &mut Vec<Rect>) {
     if total == 0 {
         return;
     }
-    let scale = bounds.area() / total as f64;
-    let mut free = bounds;
+    // Lay out squares in a stretched space, then undo the stretch.
+    let mut free = Rect { x: 0.0, y: 0.0, w: bounds.w / proportion, h: bounds.h };
+    let scale = free.area() / total as f64;
+    let first = out.len();
     let mut start = 0;
     while start < sizes.len() {
         let side = free.w.min(free.h) as f64;
-        let largest = sizes[start] as f64 * scale;
+        let mut sum = sizes[start] as f64 * scale;
+        let (mut largest, mut smallest) = (sum, sum);
+        let mut worst = worst_ratio(largest, smallest, sum, side);
         let mut end = start + 1;
-        let mut sum = largest;
-        let mut worst = worst_ratio(largest, largest, sum, side);
         while end < sizes.len() {
             let area = sizes[end] as f64 * scale;
-            let ratio = worst_ratio(largest, area, sum + area, side);
+            let (large, small) = (largest.max(area), smallest.min(area));
+            let ratio = worst_ratio(large, small, sum + area, side);
             if ratio > worst {
                 break;
             }
-            worst = ratio;
+            (largest, smallest, worst) = (large, small, ratio);
             sum += area;
             end += 1;
         }
         free = place_row(&sizes[start..end], scale, sum, free, out);
         start = end;
+    }
+    for rect in &mut out[first..] {
+        rect.x = bounds.x + rect.x * proportion;
+        rect.y += bounds.y;
+        rect.w *= proportion;
     }
 }
 
@@ -61,41 +71,19 @@ fn place_row(sizes: &[u64], scale: f64, sum: f64, free: Rect, out: &mut Vec<Rect
     let depth = (depth as f32).min(free.w.max(free.h));
     let mut offset = 0.0f64;
     for &size in sizes {
-        let share = if sum > 0.0 {
-            size as f64 * scale / sum
-        } else {
-            0.0
-        };
+        let share = if sum > 0.0 { size as f64 * scale / sum } else { 0.0 };
         let length = (share * side) as f32;
         out.push(if vertical {
-            Rect {
-                x: free.x,
-                y: free.y + offset as f32,
-                w: depth,
-                h: length,
-            }
+            Rect { x: free.x, y: free.y + offset as f32, w: depth, h: length }
         } else {
-            Rect {
-                x: free.x + offset as f32,
-                y: free.y,
-                w: length,
-                h: depth,
-            }
+            Rect { x: free.x + offset as f32, y: free.y, w: length, h: depth }
         });
         offset += share * side;
     }
     if vertical {
-        Rect {
-            x: free.x + depth,
-            w: free.w - depth,
-            ..free
-        }
+        Rect { x: free.x + depth, w: free.w - depth, ..free }
     } else {
-        Rect {
-            y: free.y + depth,
-            h: free.h - depth,
-            ..free
-        }
+        Rect { y: free.y + depth, h: free.h - depth, ..free }
     }
 }
 
@@ -103,16 +91,11 @@ fn place_row(sizes: &[u64], scale: f64, sum: f64, free: Rect, out: &mut Vec<Rect
 mod tests {
     use super::*;
 
-    const BOUNDS: Rect = Rect {
-        x: 10.0,
-        y: 20.0,
-        w: 600.0,
-        h: 400.0,
-    };
+    const BOUNDS: Rect = Rect { x: 10.0, y: 20.0, w: 600.0, h: 400.0 };
 
     fn layout(sizes: &[u64], total: u64) -> Vec<Rect> {
         let mut out = Vec::new();
-        squarify(sizes, total, BOUNDS, &mut out);
+        squarify(sizes, total, 1.0, BOUNDS, &mut out);
         out
     }
 
@@ -150,10 +133,17 @@ mod tests {
     fn handles_empty_and_zero_input() {
         assert!(layout(&[], 0).is_empty());
         assert!(layout(&[0, 0], 0).is_empty());
-        assert!(
-            layout(&[10, 0], 10)
-                .iter()
-                .all(|r| r.w.is_finite() && r.h.is_finite())
-        );
+        assert!(layout(&[10, 0], 10).iter().all(|r| r.w.is_finite() && r.h.is_finite()));
+    }
+
+    #[test]
+    fn proportion_widens_rectangles() {
+        let average = |proportion| {
+            let mut out = Vec::new();
+            squarify(&[1; 24], 24, proportion, BOUNDS, &mut out);
+            out.iter().map(|r| r.w / r.h).sum::<f32>() / 24.0
+        };
+        assert!(average(3.0) > average(1.0) * 1.5);
+        assert!(average(1.0) > average(0.4) * 1.5);
     }
 }
