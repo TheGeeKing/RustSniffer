@@ -16,6 +16,7 @@ mod tabs;
 mod task;
 mod toolbar;
 mod types;
+mod updates;
 mod view;
 
 use eframe::egui;

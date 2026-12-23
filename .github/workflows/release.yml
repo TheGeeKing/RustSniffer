@@ -77,6 +77,9 @@ jobs:
       TAG: ${{ inputs.tag || needs.release-please.outputs.tag_name }}
       TARGETS: ${{ matrix.targets }}
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # Lets the program update itself with the files of later releases. These
+      # names must stay as they are, or older versions no longer find them.
+      RUSTSNIFFER_PLATFORM: ${{ matrix.platform }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     defaults:
       run:

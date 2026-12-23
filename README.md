@@ -101,6 +101,12 @@ The toolbar can show icons with labels (default) or icons only, under **File > S
 
 Settings are stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS. For a portable copy, put a `rustsniffer.toml` next to the program, which then uses that file instead.
 
+## Updates
+
+The downloads from the releases page keep themselves up to date. At each start, they ask GitHub for the latest version, and nothing else is sent. A newer one is downloaded in the background, compared with the checksum of the release, and installed when you close the program. **Help > Updates** shows where this stands and can restart right away.
+
+Under **File > Settings > Behavior**, you can choose to be asked first, or turn the check off. It is also skipped for command lines with `autoclose`, and in programs built from source. If the program is in a folder that you cannot write to, it only tells you about new versions.
+
 ## How sizes are counted
 
 - **On disk** is the allocated space, so compressed, sparse and cloud-only files count for what they really use. **Logical** is the file length.
@@ -136,7 +142,7 @@ This retakes the pictures above and saves them in `docs`. They show a made-up dr
 
 ## Releases
 
-[release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and its changelog, from the [Conventional Commits](https://www.conventionalcommits.org) on `main`. Merging it builds the program for all three systems and publishes the release. If a build fails, run the Release workflow by hand with the tag of the draft.
+[release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and its changelog, from the [Conventional Commits](https://www.conventionalcommits.org) on `main`. Merging it builds the program for all three systems and publishes the release. If a build fails, run the Release workflow by hand with the tag of the draft. Installed copies find their update by the names of the attached files and by `SHA256SUMS`, so keep both as they are.
 
 ## Credits
 

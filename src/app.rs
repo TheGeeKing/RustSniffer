@@ -23,6 +23,7 @@ use crate::start::Start;
 use crate::tabs::{self, Tab};
 use crate::task::{Task, poll};
 use crate::toolbar;
+use crate::updates::Updates;
 use crate::view::{OwnWindow, Settings, View, filter_help};
 
 const SPACE_INTERVAL: Duration = Duration::from_secs(2);
@@ -83,6 +84,7 @@ pub struct App {
     autoclose: bool,
     /// Report being written for a command line export.
     job: Option<Job>,
+    updates: Updates,
     space_checked: Instant,
     icon: Arc<egui::IconData>,
     /// Times the graphics card was lost.
@@ -92,7 +94,12 @@ pub struct App {
 impl App {
     pub fn new(ctx: &Context, commands: Result<Commands, String>) -> Self {
         let (config, warning) = Config::load();
+        // Scripts should not depend on the network, nor change the program.
+        let is_script = commands.as_ref().is_ok_and(|commands| commands.autoclose);
         let mut app = Self::with_config(ctx, config, commands);
+        if !is_script {
+            app.updates.start(ctx, &app.config);
+        }
         if let Some(warning) = warning {
             app.report_error(warning);
         }
@@ -131,6 +138,7 @@ impl App {
             command_help_open: false,
             autoclose: false,
             job: None,
+            updates: Updates::default(),
             space_checked: Instant::now(),
             icon: Arc::new(crate::icon()),
             recoveries: 0,
@@ -450,7 +458,10 @@ impl App {
                 self.filter_help_open |= ui.button("Filters").clicked();
                 self.keys_help_open |= ui.button("Keyboard and mouse").clicked();
                 self.command_help_open |= ui.button("Command line").clicked();
+                ui.separator();
+                self.updates.open |= ui.button("Updates").clicked();
             });
+            self.updates.menu_button(ui);
             if !self.opening.is_empty() {
                 ui.separator();
                 ui.spinner();
@@ -763,6 +774,7 @@ impl App {
             .open(&mut self.command_help_open)
             .default_width(620.0)
             .show(ctx, |ui| ui.monospace(cli::HELP));
+        self.updates.window(ctx, &self.config);
         self.log_window(ctx);
     }
 
@@ -864,6 +876,9 @@ impl App {
     pub fn background(&mut self, ctx: &Context) {
         self.poll_opening(ctx);
         self.run_outputs(ctx);
+        if let Some(error) = self.updates.poll(ctx, &self.config) {
+            self.log(error);
+        }
         if self.space_checked.elapsed() > SPACE_INTERVAL {
             self.space_checked = Instant::now();
             self.scans().for_each(|scan| scan.refresh_space());
@@ -876,6 +891,11 @@ impl App {
             let command = ViewportCommand::RequestUserAttention(flash);
             ctx.send_viewport_cmd_to(ViewportId::ROOT, command);
         }
+    }
+
+    /// Last thing to do before the program ends.
+    pub fn close(&mut self) {
+        self.updates.finish(&self.config);
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -1171,6 +1191,19 @@ mod tests {
         assert_eq!(h.app.views[0].detail, detail - 1);
         h.key(Key::W, Modifiers::COMMAND);
         assert_eq!(h.app.views.len(), 1);
+    }
+
+    #[test]
+    fn updates_are_offered_but_not_from_source() {
+        let mut h = Harness::new(&[]);
+        h.frame(vec![]);
+        assert!(!h.shows("Update available"));
+        h.app.updates = Updates::with_available();
+        h.frame(vec![]);
+        h.click("Update available");
+        (0..3).for_each(|_| h.frame(vec![]));
+        assert!(h.shows("Version 999.0.0 is available"), "{:?}", h.text);
+        assert!(h.shows("built from source") && !h.shows("Download and install"));
     }
 
     #[test]

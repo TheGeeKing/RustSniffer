@@ -1,7 +1,7 @@
 //! Settings window. Changes apply right away.
 
 use eframe::egui::{self, Slider, TextEdit, Ui};
-use rustsniffer::config::{Color, Config, FileClass, Panes, Style, ViewKind};
+use rustsniffer::config::{Color, Config, FileClass, Panes, Style, Updates, ViewKind};
 use rustsniffer::tree::SizeMode;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -110,6 +110,20 @@ fn behavior(ui: &mut Ui, config: &mut Config) {
     ui.checkbox(&mut config.tooltip_ages, "Show file ages in the tooltip");
     ui.checkbox(&mut config.log_warnings, "Log folders that cannot be read");
     ui.checkbox(&mut config.popup_log, "Open the log when something is added");
+    // Others are updated by whoever built them.
+    if rustsniffer::update::is_supported() {
+        updates(ui, config);
+    }
+}
+
+fn updates(ui: &mut Ui, config: &mut Config) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label("New versions");
+        ui.selectable_value(&mut config.updates, Updates::Install, "Install when closing");
+        ui.selectable_value(&mut config.updates, Updates::Ask, "Ask first");
+        ui.selectable_value(&mut config.updates, Updates::Off, "Do not check");
+    });
 }
 
 fn look(ui: &mut Ui, config: &mut Config) {

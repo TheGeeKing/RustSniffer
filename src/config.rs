@@ -60,6 +60,17 @@ pub enum Panes {
     Sidebar,
 }
 
+/// What to do about new versions of the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Updates {
+    /// Download them, and install them when the program closes.
+    Install,
+    /// Say that there is one.
+    Ask,
+    /// Do not look for them.
+    Off,
+}
+
 /// Named group of file extensions with its own color.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileClass {
@@ -110,6 +121,7 @@ pub struct Config {
     pub tooltip_ages: bool,
     pub popup_log: bool,
     pub log_warnings: bool,
+    pub updates: Updates,
     // Look
     /// Names under the icons of the toolbar.
     pub toolbar_labels: bool,
@@ -159,6 +171,7 @@ impl Default for Config {
             tooltip_ages: true,
             popup_log: false,
             log_warnings: true,
+            updates: Updates::Install,
             toolbar_labels: true,
             cushions: false,
             level_contrast: 0.3,
@@ -246,8 +259,8 @@ pub fn path() -> PathBuf {
     }
 }
 
-/// The file of this program, where it was at the start. Some systems notice when
-/// it is moved.
+/// The file of this program, where it was at the start. An update moves it, which
+/// some systems notice.
 pub fn program() -> Option<&'static Path> {
     static PROGRAM: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_exe().ok());
     PROGRAM.as_deref()
