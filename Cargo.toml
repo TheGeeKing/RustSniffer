@@ -11,6 +11,7 @@ eframe = "0.38.1"
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Environment", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Security",

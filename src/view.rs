@@ -1,0 +1,565 @@
+//! One view of a scan: position, filter, toolbar and map.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Color32, Key, Layout, ProgressBar, RichText, TextEdit, Ui};
+use rustsniffer::config::{Config, Style};
+use rustsniffer::filter::{Filter, Filtered, TAG_NAMES};
+use rustsniffer::format::{bytes, count};
+use rustsniffer::scan::{Pass, Scan};
+use rustsniffer::tree::{NodeId, ROOT, SizeMode};
+
+use crate::cli::Output;
+use crate::map::{Action, Input, Map};
+
+pub const MAX_DETAIL: u16 = 50;
+/// Time spent on filtering in each frame.
+const FILTER_SLICE: Duration = Duration::from_millis(6);
+/// After this long without mouse activity, a running scan redraws less often.
+const IDLE: Duration = Duration::from_secs(2);
+const IDLE_INTERVAL: Duration = Duration::from_millis(400);
+
+pub struct View {
+    pub id: u64,
+    pub scan: Arc<Scan>,
+    /// Folder the view was opened on, which may be inside a larger scan.
+    pub base: NodeId,
+    /// Folder that fills the view.
+    pub root: NodeId,
+    back: Vec<NodeId>,
+    forward: Vec<NodeId>,
+    pub detail: u16,
+    pub style: Style,
+    pub show_free: bool,
+    pub show_unknown: bool,
+    pub mode: SizeMode,
+    filter_text: String,
+    /// Text of the filter in use.
+    applied: String,
+    filter_error: Option<String>,
+    filtered: Option<Filtered>,
+    /// Replaces `filtered` once it has seen the whole tree.
+    next: Option<Filtered>,
+    filter_revision: u64,
+    map: Map,
+    /// Reports requested on the command line and not written yet.
+    pub outputs: Vec<Output>,
+    /// The user changed something that calls automatic exports off.
+    pub touched: bool,
+    last_pointer: Instant,
+    was_scanning: bool,
+}
+
+/// Settings shared by all views.
+#[derive(Clone, Copy)]
+pub struct Settings<'a> {
+    pub config: &'a Config,
+    pub revision: u64,
+    pub classes: &'a HashMap<String, usize>,
+}
+
+impl View {
+    pub fn new(id: u64, scan: Arc<Scan>, base: NodeId, config: &Config) -> Self {
+        Self {
+            id,
+            scan,
+            base,
+            root: base,
+            back: Vec::new(),
+            forward: Vec::new(),
+            detail: config.detail,
+            style: config.style,
+            show_free: config.show_free,
+            show_unknown: config.show_unknown,
+            mode: config.size_mode,
+            filter_text: String::new(),
+            applied: String::new(),
+            filter_error: None,
+            filtered: None,
+            next: None,
+            filter_revision: 0,
+            map: Map::default(),
+            outputs: Vec::new(),
+            touched: false,
+            last_pointer: Instant::now(),
+            was_scanning: true,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        if self.scan.is_snapshot {
+            let name = self.scan.path.file_name().unwrap_or_default();
+            return format!("[{}] {}", name.to_string_lossy(), self.scan.tree().path(self.base));
+        }
+        self.scan.tree().path(self.base)
+    }
+
+    pub fn zoom_to(&mut self, id: NodeId) {
+        let id = {
+            let tree = self.scan.tree();
+            let node = tree.node(id);
+            if node.is_dir() { id } else { node.parent().unwrap_or(self.base) }
+        };
+        if id != self.root {
+            self.back.push(self.root);
+            self.forward.clear();
+            self.root = id;
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(id) = self.back.pop() {
+            self.forward.push(self.root);
+            self.root = id;
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if let Some(id) = self.forward.pop() {
+            self.back.push(self.root);
+            self.root = id;
+        }
+    }
+
+    pub fn go_up(&mut self) {
+        let parent = self.scan.tree().node(self.root).parent();
+        if self.root != self.base
+            && let Some(parent) = parent
+        {
+            self.map.selected = Some(self.root);
+            self.zoom_to(parent);
+        }
+    }
+
+    pub fn go_home(&mut self) {
+        self.zoom_to(self.base);
+    }
+
+    pub fn change_detail(&mut self, step: i16) {
+        self.detail = self.detail.saturating_add_signed(step).clamp(1, MAX_DETAIL);
+    }
+
+    pub fn toggle_scan(&mut self) {
+        if self.scan.is_snapshot {
+            return;
+        }
+        if self.scan.is_running(Pass::Full) {
+            self.scan.stop(Pass::Full);
+            self.touched = true;
+        } else {
+            self.scan.rescan();
+        }
+    }
+
+    pub fn toggle_folder_scan(&mut self) {
+        if self.scan.is_running(Pass::Folder) {
+            self.scan.stop(Pass::Folder);
+        } else {
+            self.scan.rescan_folder(self.root);
+        }
+    }
+
+    pub fn toggle_style(&mut self) {
+        self.style = match self.style {
+            Style::Flat => Style::Classes,
+            Style::Classes => Style::Flat,
+        };
+    }
+
+    /// Tags the element under the mouse, or removes that same tag.
+    pub fn toggle_tag(&mut self, tag: u8) {
+        if let Some(id) = self.map.hovered {
+            let mut tree = self.scan.tree();
+            let tag = if tree.node(id).tag == tag { 0 } else { tag };
+            tree.set_tag(id, tag);
+        }
+    }
+
+    pub fn clear_tags(&mut self) {
+        self.scan.tree().clear_tags(self.root);
+    }
+
+    pub fn set_filter(&mut self, text: &str, config: &Config) {
+        self.filter_text = text.to_owned();
+        self.apply_filter(config);
+    }
+
+    pub fn filter_error(&self) -> Option<&str> {
+        self.filter_error.as_deref()
+    }
+
+    fn apply_filter(&mut self, config: &Config) {
+        self.filter_error = None;
+        match Filter::parse(&self.filter_text, &config.classes) {
+            Ok(Some(filter)) => self.next = Some(Filtered::new(filter, &self.scan.tree())),
+            Ok(None) => {
+                self.next = None;
+                self.filtered = None;
+            }
+            Err(error) => {
+                self.filter_error = Some(error);
+                return;
+            }
+        }
+        self.applied = self.filter_text.clone();
+        self.filter_revision += 1;
+    }
+
+    /// The filter in use, for exports.
+    pub fn filter(&self) -> Option<Filter> {
+        self.next.as_ref().or(self.filtered.as_ref()).map(|f| f.filter.clone())
+    }
+
+    /// Catches up with the tree. Returns the progress if more time is needed.
+    fn advance_filter(&mut self) -> Option<f32> {
+        let start = Instant::now();
+        while self.next.is_some() || self.filtered.is_some() {
+            let tree = self.scan.tree();
+            if self.next.is_none()
+                && let Some(current) = self.filtered.as_ref().filter(|f| f.is_stale(&tree))
+            {
+                // Keep showing the old result until the new one is complete.
+                self.next = Some(Filtered::new(current.filter.clone(), &tree));
+            }
+            if let Some(next) = self.next.as_mut().filter(|n| n.is_stale(&tree)) {
+                *next = Filtered::new(next.filter.clone(), &tree);
+            }
+            let is_next = self.next.is_some();
+            let current = self.next.as_mut().or(self.filtered.as_mut())?;
+            let done = current.advance(&tree, 20_000);
+            let progress = current.progress(&tree);
+            self.filter_revision += (is_next && done || !is_next) as u64;
+            if done {
+                if is_next {
+                    self.filtered = self.next.take();
+                }
+                return None;
+            }
+            if start.elapsed() > FILTER_SLICE {
+                return Some(progress);
+            }
+        }
+        None
+    }
+
+    /// Moves out of folders that were deleted.
+    fn leave_removed_folders(&mut self) {
+        let tree = self.scan.tree();
+        while self.root != self.base && tree.node(self.root).is_removed() {
+            self.root = tree.node(self.root).parent().unwrap_or(ROOT);
+        }
+        self.back.retain(|&id| !tree.node(id).is_removed());
+        self.forward.retain(|&id| !tree.node(id).is_removed());
+    }
+
+    /// Returns true once when a scan ends.
+    pub fn scan_ended(&mut self) -> bool {
+        let scanning = self.scan.is_running(Pass::Full);
+        std::mem::replace(&mut self.was_scanning, scanning) && !scanning
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, settings: Settings) -> Option<Action> {
+        self.leave_removed_folders();
+        let had_filter = self.filtered.is_some();
+        let filtering = self.advance_filter();
+        if filtering.is_some() || had_filter != self.filtered.is_some() {
+            ui.ctx().request_repaint();
+        }
+
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+            self.toolbar(ui, settings.config);
+            self.path_bar(ui, filtering);
+        });
+        self.status_bar(ui, settings.config);
+
+        let scanning = self.scan.is_running(Pass::Full) || self.scan.is_running(Pass::Folder);
+        if ui.input(|i| i.pointer.velocity() != egui::Vec2::ZERO || i.pointer.any_down()) {
+            self.last_pointer = Instant::now();
+        }
+        let mut interval = Duration::from_millis(1000 / settings.config.scan_fps.max(1) as u64);
+        if settings.config.adaptive_fps && self.last_pointer.elapsed() > IDLE {
+            interval = interval.max(IDLE_INTERVAL);
+        }
+        if scanning {
+            ui.ctx().request_repaint_after(interval);
+        }
+
+        let (space, unknown, share) = {
+            let tree = self.scan.tree();
+            let size = |id| match &self.filtered {
+                Some(filtered) => filtered.get(id).size(self.mode),
+                None => tree.node(id).size(self.mode),
+            };
+            let share = size(self.root) as f32 / size(self.base).max(1) as f32;
+            // Space is only comparable to the full contents of a drive.
+            let space = self.scan.space().filter(|_| self.root == ROOT && self.filtered.is_none());
+            let scanned = tree.node(ROOT).size(SizeMode::OnDisk);
+            let unknown = space.map(|s| s.total.saturating_sub(s.free).saturating_sub(scanned));
+            (space, unknown, share)
+        };
+        let input = Input {
+            config: settings.config,
+            config_revision: settings.revision,
+            classes: settings.classes,
+            root: self.root,
+            is_drive: self.root == ROOT && self.scan.space().is_some(),
+            mode: self.mode,
+            style: self.style,
+            detail: self.detail,
+            free: space.filter(|_| self.show_free).map(|s| s.free),
+            unknown: unknown.filter(|_| self.show_unknown),
+            filtered: self.filtered.as_ref(),
+            filter_revision: self.filter_revision,
+            interval,
+        };
+
+        // How much of everything scanned is in view.
+        let area = ui.available_rect_before_wrap();
+        let mut bar = area;
+        bar.max.x = bar.min.x + 5.0;
+        ui.painter().rect_filled(bar, 0.0, ui.visuals().extreme_bg_color);
+        bar.min.y = bar.max.y - bar.height() * share.clamp(0.0, 1.0);
+        ui.painter().rect_filled(bar, 0.0, ui.visuals().selection.bg_fill);
+
+        let mut map_area = area;
+        map_area.min.x += 6.0;
+        let scan = &self.scan;
+        let map = &mut self.map;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(map_area), |ui| {
+            if !scan.is_snapshot {
+                return map.show(ui, &input, || scan.tree());
+            }
+            // Framed, to tell it from a live scan.
+            let frame = egui::Frame::new().fill(Color32::from_rgb(90, 74, 120)).inner_margin(5);
+            frame
+                .show(ui, |ui| {
+                    ui.colored_label(Color32::WHITE, format!("Snapshot {}", scan.path.display()));
+                    map.show(ui, &input, || scan.tree())
+                })
+                .inner
+        })
+        .inner
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui, config: &Config) {
+        ui.horizontal_wrapped(|ui| {
+            let button = |ui: &mut Ui, enabled: bool, icon: &str, hint: &str| {
+                ui.add_enabled(enabled, egui::Button::new(icon)).on_hover_text(hint).clicked()
+            };
+            if button(ui, !self.back.is_empty(), "⬅", "Back (Backspace)") {
+                self.go_back();
+            }
+            if button(ui, !self.forward.is_empty(), "➡", "Forward (Shift+Backspace)") {
+                self.go_forward();
+            }
+            if button(ui, self.root != self.base, "⬆", "Up one level (Ctrl+Up)") {
+                self.go_up();
+            }
+            if button(ui, self.root != self.base, "🏠", "Home (Ctrl+Home)") {
+                self.go_home();
+            }
+            ui.separator();
+            let live = !self.scan.is_snapshot;
+            let full = self.scan.is_running(Pass::Full);
+            let hint = if full { "Stop the scan" } else { "Scan everything again (F5)" };
+            if button(ui, live, if full { "⏹ Stop" } else { "🔃 Scan" }, hint) {
+                self.toggle_scan();
+            }
+            let folder = self.scan.is_running(Pass::Folder);
+            let hint = if folder {
+                "Stop scanning this folder"
+            } else {
+                "Scan only the zoomed folder, ahead of the main scan"
+            };
+            let inside = live && self.root != self.base;
+            if button(ui, inside, if folder { "⏹ Folder" } else { "🔃 Folder" }, hint) {
+                self.toggle_folder_scan();
+            }
+            ui.separator();
+            if button(ui, self.detail > 1, "➖", "Less detail (Ctrl -)") {
+                self.change_detail(-1);
+            }
+            ui.label(self.detail.to_string()).on_hover_text("Levels shown");
+            if button(ui, self.detail < MAX_DETAIL, "➕", "More detail (Ctrl +)") {
+                self.change_detail(1);
+            }
+            ui.separator();
+            let mut classes = self.style == Style::Classes;
+            if ui
+                .toggle_value(&mut classes, "Types")
+                .on_hover_text("Color by file type (Ctrl+T)")
+                .clicked()
+            {
+                self.toggle_style();
+            }
+            let drive = self.scan.space().is_some();
+            ui.add_enabled_ui(drive, |ui| {
+                ui.toggle_value(&mut self.show_free, "Free")
+                    .on_hover_text("Show free space (Ctrl+F)");
+                ui.toggle_value(&mut self.show_unknown, "Unknown")
+                    .on_hover_text("Show space not scanned or not accessible (Ctrl+U)");
+            });
+            ui.separator();
+            ui.selectable_value(&mut self.mode, SizeMode::OnDisk, "On disk");
+            ui.selectable_value(&mut self.mode, SizeMode::Logical, "Logical");
+            ui.separator();
+
+            let color = self.filter_error.as_ref().map(|_| ui.visuals().error_fg_color);
+            let edit = TextEdit::singleline(&mut self.filter_text)
+                .hint_text("Filter, e.g. *.jpg;>1mb")
+                .desired_width(220.0)
+                .text_color_opt(color);
+            let response = ui.add(edit).on_hover_ui(filter_help);
+            let entered = response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if entered || button(ui, self.filter_text != self.applied, "Filter", "Apply (Enter)") {
+                self.touched = true;
+                self.apply_filter(config);
+            }
+            if button(
+                ui,
+                !self.applied.is_empty() || !self.filter_text.is_empty(),
+                "Clear",
+                "Remove the filter",
+            ) {
+                self.touched = true;
+                self.set_filter("", config);
+            }
+            if let Some(error) = &self.filter_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+    }
+
+    fn path_bar(&mut self, ui: &mut Ui, filtering: Option<f32>) {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.progress(ui, filtering);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    egui::ScrollArea::horizontal().stick_to_right(true).show(ui, |ui| {
+                        self.breadcrumbs(ui);
+                    });
+                });
+            });
+        });
+    }
+
+    fn progress(&self, ui: &mut Ui, filtering: Option<f32>) {
+        let bar = |ui: &mut Ui, value: f32, text: String| {
+            ui.add(ProgressBar::new(value).desired_width(150.0).text(text));
+        };
+        if let Some(value) = filtering {
+            bar(ui, value, format!("Filtering {:.0}%", value * 100.0));
+        } else if self.scan.is_running(Pass::Full) {
+            let scanned = self.scan.tree().node(ROOT).size(SizeMode::OnDisk);
+            match self.scan.space() {
+                Some(space) => {
+                    let used = space.total.saturating_sub(space.free).max(1);
+                    let value = (scanned as f32 / used as f32).min(1.0);
+                    bar(ui, value, format!("Scanning {:.0}%", value * 100.0));
+                }
+                None => {
+                    ui.label("Scanning...");
+                    ui.spinner();
+                }
+            }
+        } else if self.scan.is_running(Pass::Folder) {
+            ui.label("Scanning folder...");
+            ui.spinner();
+        }
+    }
+
+    fn breadcrumbs(&mut self, ui: &mut Ui) {
+        let crumbs: Vec<(NodeId, String)> = {
+            let tree = self.scan.tree();
+            let mut ids = tree.ancestry(self.root);
+            ids.retain(|&id| id >= self.base);
+            let name = |id| if id == self.base { tree.path(id) } else { tree.name(id).to_owned() };
+            ids.into_iter().map(|id| (id, name(id))).collect()
+        };
+        for (i, (id, name)) in crumbs.into_iter().enumerate() {
+            if i > 0 {
+                ui.weak(">");
+            }
+            if ui.selectable_label(id == self.root, name).clicked() {
+                self.zoom_to(id);
+            }
+        }
+    }
+
+    fn status_bar(&self, ui: &mut Ui, config: &Config) {
+        let (size, files, tagged) = {
+            let tree = self.scan.tree();
+            let node = tree.node(self.root);
+            let totals = self.filtered.as_ref().map(|f| f.get(self.root));
+            let size = totals.map_or(node.size(self.mode), |t| t.size(self.mode));
+            (size, totals.map_or(node.files, |t| t.files), node.tag)
+        };
+        egui::Panel::bottom(egui::Id::unique(("status", self.id))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} in {} files", bytes(size), count(files as u64)));
+                if self.filtered.is_some() {
+                    ui.weak("(filtered)");
+                }
+                if tagged > 0 {
+                    ui.weak(format!("tagged {}", TAG_NAMES[tagged as usize - 1]));
+                }
+                if let Some(space) = self.scan.space() {
+                    ui.separator();
+                    ui.label(format!("{} free of {}", bytes(space.free), bytes(space.total)));
+                }
+                if self.scan.is_snapshot {
+                    return;
+                }
+                ui.separator();
+                let seconds = self.scan.elapsed().as_secs_f64();
+                if self.scan.is_running(Pass::Full) {
+                    ui.label(format!("{seconds:.0} s"));
+                } else {
+                    ui.label(format!("scanned in {seconds:.1} s"));
+                }
+                let unreadable = self.scan.unreadable();
+                if unreadable > 0 {
+                    ui.separator();
+                    ui.label(format!("{} folders not readable", count(unreadable))).on_hover_text(
+                        "Run as administrator to include them. The log has the list.",
+                    );
+                }
+                ui.separator();
+                if self.scan.missed_changes() {
+                    let text = RichText::new("changes missed, scan again");
+                    ui.colored_label(ui.visuals().warn_fg_color, text);
+                } else if self.scan.is_watching() {
+                    ui.weak("live");
+                } else if config.live_updates {
+                    ui.weak("no live updates here");
+                }
+            });
+        });
+    }
+}
+
+pub fn filter_help(ui: &mut Ui) {
+    egui::Grid::new("filter help").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+        for (example, meaning) in [
+            ("*.jpg;*.gif", "files with either name"),
+            ("|*.jpg", "everything but these"),
+            (r"\temp", "files in folders with this name, at any depth"),
+            (">100mb", "bigger on disk"),
+            ("logical<1kb", "smaller by file length"),
+            (">1year", "not modified for a year"),
+            ("access<2weeks", "used in the last two weeks (creation, modify, access)"),
+            (":red or :1", "tagged red (yellow, green, blue, all)"),
+            (":tag:red+green-blue", "red or green, but not blue"),
+            (":attr:hidden+system", "with either attribute"),
+            (":class:Video", "file types from the settings"),
+            ("*.jpg;>1mb;<3months;|:red", "all of it combined"),
+        ] {
+            ui.monospace(example);
+            ui.label(meaning);
+            ui.end_row();
+        }
+    });
+}
