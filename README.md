@@ -1,6 +1,16 @@
 # RustSniffer
 
-A fast disk space visualizer for Windows, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer, or a sortable tree next to a map of all files, in the spirit of WinDirStat.
+A fast disk space visualizer for Windows, Linux and macOS, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer, or a sortable tree next to a map of all files, in the spirit of WinDirStat.
+
+## Install
+
+Download the file for your system from the [releases](../../releases) and unpack it.
+
+- **Windows:** `windows-x64`. Nothing else needs to be installed.
+- **Linux:** `linux-x64`. Needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40) and a Vulkan or OpenGL driver.
+- **macOS:** `macos-universal`, for Apple and Intel processors, from macOS 11 on. The app is not signed with an Apple certificate, so macOS blocks it at first. Allow it with `xattr -dr com.apple.quarantine RustSniffer.app`.
+
+Or run it from the source:
 
 ```powershell
 cargo run --release                  # choose drives, folders or a snapshot
@@ -16,11 +26,11 @@ cargo run --release -- C:\Windows    # scan a folder right away
 - Filters by name, folder, size, age, attributes, file type and color tag
 - Free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views, as tabs, side by side or in windows of their own. Views on the same drive share one scan.
-- The Explorer context menu on any element
-- Folders that need administrator rights can be added afterwards, without a new scan
+- The Explorer context menu on any element. On Linux and macOS, a menu to open it, show it in the file manager or move it to the trash.
+- Folders that need administrator rights can be added afterwards, without a new scan (Windows)
 - Snapshots of a scan to open later, and lists written by `du -a`
 - Text reports with editable templates and a preview
-- Optional scan of NTFS alternate data streams
+- Optional scan of NTFS alternate data streams (Windows)
 
 ## Mouse and keyboard
 
@@ -28,7 +38,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 | --- | --- |
 | Click | Select, and open one more level |
 | Double-click | Zoom in. On the outer box: up one level |
-| Right-click | Explorer menu |
+| Right-click | Menu |
 | Backspace, Shift+Backspace, mouse side buttons | Back and forward |
 | Ctrl+Up, Ctrl+Home | Up one level, home |
 | Ctrl + and - | More or less detail |
@@ -68,20 +78,27 @@ rustsniffer scan C:\ export "Grouped by folder" C:\report.txt save C:\scan.rsnif
 rustsniffer load C:\scan.rsnif
 ```
 
+On Linux and macOS, put filters and lists of paths in quotes, since the shell uses `;`, `*` and `>` itself.
+
 `rustsniffer help` lists all commands. Exports run once the scans are done.
 
 ## Settings
 
 The toolbar can show icons with labels (default) or icons only, under **File > Settings > Look**. The same page has a shaded texture for the map of the tree view, which is off by default. The view and layout that new views start with are under **Geometry**.
 
-Stored in `%APPDATA%\RustSniffer\rustsniffer.toml`. For a portable copy, put a `rustsniffer.toml` next to the program and it is used instead.
+Stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS. For a portable copy, put a `rustsniffer.toml` next to the program and it is used instead.
 
 ## How sizes are counted
 
 - **On disk** is the allocated space, so compressed, sparse and cloud-only files count for what they really use. **Logical** is the file length.
 - On NTFS, a file with several hard links counts once, under whichever link is read first. If that link is deleted while the scan is open, the others count as zero until the next scan.
-- Junctions and symbolic links are listed but not followed.
-- Folders you have no right to read count as zero until you choose **Read as administrator** in the status bar. This adds them to the open scan through a helper process, which Windows asks you to allow and which exits when it is done. A new scan keeps their last known sizes. Their alternate data streams are not listed, and changes inside them do not show up live.
+- Junctions and symbolic links are listed but not followed. Neither are other drives mounted inside the scanned folder.
+- On Linux and macOS, folders you have no right to read count as zero. Run the program as root to include them.
+- On Windows, they count as zero until you choose **Read as administrator** in the status bar. This adds them to the open scan through a helper process, which Windows asks you to allow and which exits when it is done. A new scan keeps their last known sizes. Their alternate data streams are not listed, and changes inside them do not show up live.
+
+## Live updates on Linux
+
+Linux has to be asked about every folder on its own, up to a limit. If the log says that it was reached, raise `fs.inotify.max_user_watches` with `sysctl`.
 
 ## Differences from SpaceSniffer
 
@@ -103,6 +120,10 @@ pwsh scripts/screenshots.ps1
 ```
 
 Takes pictures of every layout into `docs`. They show a made-up drive from `examples/mock.rs`, never real files.
+
+## Releases
+
+[release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and its changelog, from the [Conventional Commits](https://www.conventionalcommits.org) on `main`. Merging it builds the program for all three systems and publishes the release. If a build fails, run the Release workflow by hand with the tag of the draft.
 
 ## Credits
 
