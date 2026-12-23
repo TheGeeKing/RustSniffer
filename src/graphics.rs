@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{Context, FullOutput, RawInput, Ui, ViewportBuilder, ViewportEvent, ViewportId};
 
-use eframe::wgpu::DeviceLostReason;
+use eframe::egui_wgpu::WgpuSetup;
+use eframe::wgpu::{Backends, DeviceDescriptor, DeviceLostReason, MemoryHints};
 
 use crate::app::App;
 
@@ -49,9 +50,11 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
     let mut create = Some(create);
     let mut reason = None;
     let (mut attempts, mut opened) = (0, Instant::now());
+    // Each of these loads the drivers of every graphics card, so more than one
+    // costs a lot of memory.
+    let mut backends = Some(Backends::from_env().unwrap_or(Backends::VULKAN));
     loop {
-        let options =
-            eframe::NativeOptions { viewport: place.borrow().clone(), ..Default::default() };
+        let options = options(place.borrow().clone(), backends);
         let start = |cc: &eframe::CreationContext| {
             watch(cc, &loss);
             let mut app_slot = app.borrow_mut();
@@ -79,10 +82,16 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
             (None, Ok(Err(error))) if reason.is_some() => {
                 reason = Some(error.to_string());
             }
+            // This computer needs one of the others.
+            (None, Ok(Err(_))) if backends.is_some() => {
+                backends = None;
+                continue;
+            }
             (None, Ok(result)) => return result,
             (None, Err(panic)) => panic::resume_unwind(panic),
         }
         attempts += 1;
+        backends = None;
         if attempts > ATTEMPTS {
             let reason = reason.unwrap_or_default();
             rfd::MessageDialog::new()
@@ -95,6 +104,22 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
         thread::sleep(PAUSE);
         opened = Instant::now();
     }
+}
+
+/// Settings for a window that uses one of `backends`, or any there is.
+fn options(viewport: ViewportBuilder, backends: Option<Backends>) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    if let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        if let Some(backends) = backends {
+            setup.instance_descriptor.backends = backends;
+        }
+        let describe = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| DeviceDescriptor {
+            memory_hints: MemoryHints::MemoryUsage,
+            ..describe(adapter)
+        });
+    }
+    options
 }
 
 /// Takes note when the connection behind a new window is lost.
