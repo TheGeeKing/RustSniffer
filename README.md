@@ -1,6 +1,6 @@
 # RustSniffer
 
-A fast disk space visualizer for Windows, Linux and macOS, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer, or a sortable tree next to a map of all files, in the spirit of WinDirStat.
+A fast disk space visualizer for Windows, Linux and macOS, written in Rust. It shows folders as nested boxes sized by the space they use, like SpaceSniffer, or as a sortable tree next to a map of all files, like WinDirStat.
 
 ![Folders as nested boxes, with free space in the bottom right corner](docs/boxes.png)
 
@@ -23,7 +23,7 @@ Download the file for your system from the [releases](../../releases) and unpack
 - **Linux:** `linux-x64`. Needs glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40) and a Vulkan or OpenGL driver.
 - **macOS:** `macos-universal`, for Apple and Intel processors, from macOS 11 on. The app is not signed with an Apple certificate, so macOS blocks it at first. Allow it with `xattr -dr com.apple.quarantine RustSniffer.app`.
 
-Or run it from the source:
+Or run it from source:
 
 ```powershell
 cargo run --release                  # choose drives, folders or a snapshot
@@ -37,11 +37,11 @@ cargo run --release -- C:\Windows    # scan a folder right away
   - **Boxes:** nested folders
   - **Tree:** sortable folders, file types and a map of all files, in three layouts (tree beside the map, tree above it, or a sidebar). Selecting in one place selects in the other, and clicking a file type makes its files stand out.
 - Filters by name, folder, size, age, attributes, file type and color tag
-- Free space, always in the bottom right corner, and space that was not scanned or not accessible
-- Several views, as tabs, side by side or in windows of their own. Views on the same drive share one scan.
-- The Explorer context menu on any element. On Linux and macOS, a menu to open it, show it in the file manager or move it to the trash.
+- Shows free space, always in the bottom right corner, and space that was not scanned or not accessible
+- Several views at once, as tabs, side by side or in their own windows. Views on the same drive share one scan.
+- Right-click any element for its Explorer context menu. On Linux and macOS, the menu can open it, show it in the file manager or move it to the trash.
 - Folders that need administrator rights can be added afterwards, without a new scan (Windows)
-- Snapshots of a scan to open later, and lists written by `du -a`
+- Saves snapshots of a scan to open later, and opens lists written by `du -a`
 - Text reports with editable templates and a preview
 - Optional scan of NTFS alternate data streams (Windows)
 
@@ -99,7 +99,7 @@ On Linux and macOS, put filters and lists of paths in quotes, since the shell us
 
 The toolbar can show icons with labels (default) or icons only, under **File > Settings > Look**. The same page has a shaded texture for the map of the tree view, which is off by default. The view and layout that new views start with are under **Geometry**.
 
-Stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS. For a portable copy, put a `rustsniffer.toml` next to the program and it is used instead.
+Settings are stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS. For a portable copy, put a `rustsniffer.toml` next to the program, which then uses that file instead.
 
 ## How sizes are counted
 
@@ -111,11 +111,11 @@ Stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows, `~/.config` 
 
 ## Live updates on Linux
 
-Linux has to be asked about every folder on its own, up to a limit. If the log says that it was reached, raise `fs.inotify.max_user_watches` with `sysctl`.
+On Linux, every folder has to be watched separately, up to a system limit. If the log says the limit was reached, raise `fs.inotify.max_user_watches` with `sysctl`.
 
 ## Differences from SpaceSniffer
 
-- Snapshots use a format of their own (`.rsnif`). SpaceSniffer's `.sns` files cannot be opened, as the format is not documented.
+- Snapshots have their own format (`.rsnif`). RustSniffer cannot open SpaceSniffer's `.sns` files, because that format is not documented.
 - Live updates need a file system that reports changes, which some network drives do not.
 
 See the [roadmap](ROADMAP.md) for what comes next.
