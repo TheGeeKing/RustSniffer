@@ -22,6 +22,7 @@ use crate::shell::{self, Choice};
 use crate::start::Start;
 use crate::tabs::{self, Tab};
 use crate::task::{Task, poll};
+use crate::toolbar;
 use crate::view::{OwnWindow, Settings, View, filter_help};
 
 const SPACE_INTERVAL: Duration = Duration::from_secs(2);
@@ -87,6 +88,7 @@ impl App {
 
     fn with_config(ctx: &Context, config: Config, commands: Result<Commands, String>) -> Self {
         ctx.set_theme(egui::Theme::Dark);
+        toolbar::install_icons(ctx);
         // Ctrl with + and - changes the detail level instead.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let mut app = Self {

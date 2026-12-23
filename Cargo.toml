@@ -8,6 +8,7 @@ default-run = "rustsniffer"
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 eframe = "0.38.1"
+egui-phosphor = { version = "0.15.0", default-features = false, features = ["fill"] }
 rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"

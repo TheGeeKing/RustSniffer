@@ -15,6 +15,7 @@ use rustsniffer::tree::{NodeId, ROOT, SizeMode};
 use crate::cli::Output;
 use crate::map::{Action, Input, Map};
 use crate::tabs::Activity;
+use crate::toolbar::{self, BLUE, GREEN, ORANGE, PURPLE, RED, Tool, YELLOW, icons};
 
 pub const MAX_DETAIL: u16 = 50;
 /// Time spent on filtering in each frame.
@@ -403,67 +404,92 @@ impl View {
 
     fn toolbar(&mut self, ui: &mut Ui, config: &Config) {
         ui.horizontal_wrapped(|ui| {
-            let button = |ui: &mut Ui, enabled: bool, icon: &str, hint: &str| {
-                ui.add_enabled(enabled, egui::Button::new(icon)).on_hover_text(hint).clicked()
+            let labels = config.toolbar_labels;
+            ui.set_min_height(toolbar::height(labels));
+            let tool = |ui: &mut Ui, enabled, icon, color, label, hint| {
+                Tool { icon, label, hint, color, enabled, on: None }.show(ui, labels)
             };
-            if button(ui, !self.back.is_empty(), "⬅", "Back (Backspace)") {
+            let toggle = |ui: &mut Ui, enabled, on, icon, color, label, hint| {
+                Tool { icon, label, hint, color, enabled, on: Some(on) }.show(ui, labels)
+            };
+            let can_go_back = !self.back.is_empty();
+            if tool(ui, can_go_back, icons::ARROW_CIRCLE_LEFT, BLUE, "Back", "Backspace") {
                 self.go_back();
             }
-            if button(ui, !self.forward.is_empty(), "➡", "Forward (Shift+Backspace)") {
+            let can_go_forward = !self.forward.is_empty();
+            let hint = "Shift+Backspace";
+            if tool(ui, can_go_forward, icons::ARROW_CIRCLE_RIGHT, BLUE, "Forward", hint) {
                 self.go_forward();
             }
-            if button(ui, self.root != self.base, "⬆", "Up one level (Ctrl+Up)") {
+            let inside = self.root != self.base;
+            if tool(ui, inside, icons::ARROW_FAT_UP, YELLOW, "Up", "Up one level (Ctrl+Up)") {
                 self.go_up();
             }
-            if button(ui, self.root != self.base, "🏠", "Home (Ctrl+Home)") {
+            let hint = "Back to where the view started (Ctrl+Home)";
+            if tool(ui, inside, icons::HOUSE, BLUE, "Home", hint) {
                 self.go_home();
             }
-            ui.separator();
+            toolbar::separator(ui, labels);
             let live = !self.scan.is_snapshot;
-            let full = self.scan.is_running(Pass::Full);
-            let hint = if full { "Stop the scan" } else { "Scan everything again (F5)" };
-            if button(ui, live, if full { "⏹ Stop" } else { "🔃 Scan" }, hint) {
+            let clicked = if self.scan.is_running(Pass::Full) {
+                tool(ui, live, icons::STOP, RED, "Stop", "Stop the scan (F5)")
+            } else {
+                let hint = "Scan everything again (F5)";
+                tool(ui, live, icons::ARROWS_CLOCKWISE, GREEN, "Scan", hint)
+            };
+            if clicked {
                 self.toggle_scan();
             }
-            let folder = self.scan.is_running(Pass::Folder);
-            let hint = if folder {
-                "Stop scanning this folder"
+            let clicked = if self.scan.is_running(Pass::Folder) {
+                tool(ui, live, icons::STOP, RED, "Folder", "Stop scanning this folder")
             } else {
-                "Scan only the zoomed folder, ahead of the main scan"
+                let hint = "Scan only the zoomed folder, ahead of the main scan";
+                tool(ui, live && inside, icons::FOLDER_OPEN, YELLOW, "Folder", hint)
             };
-            let inside = live && self.root != self.base;
-            if button(ui, inside, if folder { "⏹ Folder" } else { "🔃 Folder" }, hint) {
+            if clicked {
                 self.toggle_folder_scan();
             }
-            ui.separator();
-            if button(ui, self.detail > 1, "➖", "Less detail (Ctrl -)") {
+            toolbar::separator(ui, labels);
+            let hint = "Less detail (Ctrl -)";
+            if tool(ui, self.detail > 1, icons::SQUARE, BLUE, "Less", hint) {
                 self.change_detail(-1);
             }
-            ui.label(self.detail.to_string()).on_hover_text("Levels shown");
-            if button(ui, self.detail < MAX_DETAIL, "➕", "More detail (Ctrl +)") {
+            toolbar::number(ui, self.detail, "Levels shown", labels);
+            let hint = "More detail (Ctrl +)";
+            if tool(ui, self.detail < MAX_DETAIL, icons::GRID_NINE, BLUE, "More", hint) {
                 self.change_detail(1);
             }
-            ui.separator();
-            let mut classes = self.style == Style::Classes;
-            if ui
-                .toggle_value(&mut classes, "Types")
-                .on_hover_text("Color by file type (Ctrl+T)")
-                .clicked()
-            {
+            toolbar::separator(ui, labels);
+            let classes = self.style == Style::Classes;
+            let hint = "Color by file type (Ctrl+T)";
+            if toggle(ui, true, classes, icons::PALETTE, ORANGE, "Types", hint) {
                 self.toggle_style();
             }
             let drive = self.scan.space().is_some();
-            ui.add_enabled_ui(drive, |ui| {
-                ui.toggle_value(&mut self.show_free, "Free")
-                    .on_hover_text("Show free space (Ctrl+F)");
-                ui.toggle_value(&mut self.show_unknown, "Unknown")
-                    .on_hover_text("Show space not scanned or not accessible (Ctrl+U)");
-            });
-            ui.separator();
-            ui.selectable_value(&mut self.mode, SizeMode::OnDisk, "On disk");
-            ui.selectable_value(&mut self.mode, SizeMode::Logical, "Logical");
-            ui.separator();
+            let hint = "Show free space (Ctrl+F)";
+            let icon = icons::CHART_PIE_SLICE;
+            if toggle(ui, drive, drive && self.show_free, icon, GREEN, "Free", hint) {
+                self.show_free = !self.show_free;
+            }
+            let hint = "Show space not scanned or not accessible (Ctrl+U)";
+            let on = drive && self.show_unknown;
+            if toggle(ui, drive, on, icons::GHOST, PURPLE, "Unknown", hint) {
+                self.show_unknown = !self.show_unknown;
+            }
+            toolbar::separator(ui, labels);
+            for (mode, icon, label, hint) in [
+                (SizeMode::OnDisk, icons::HARD_DRIVE, "On disk", "Sizes as allocated on disk"),
+                (SizeMode::Logical, icons::RULER, "Logical", "Sizes as file lengths"),
+            ] {
+                if toggle(ui, true, self.mode == mode, icon, BLUE, label, hint) {
+                    self.mode = mode;
+                }
+            }
+            toolbar::separator(ui, labels);
 
+            let button = |ui: &mut Ui, enabled: bool, text: &str, hint: &str| {
+                ui.add_enabled(enabled, egui::Button::new(text)).on_hover_text(hint).clicked()
+            };
             let color = self.filter_error.as_ref().map(|_| ui.visuals().error_fg_color);
             let edit = TextEdit::singleline(&mut self.filter_text)
                 .hint_text("Filter, e.g. *.jpg;>1mb")

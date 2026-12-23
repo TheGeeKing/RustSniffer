@@ -9,6 +9,7 @@ mod shell;
 mod start;
 mod tabs;
 mod task;
+mod toolbar;
 mod view;
 
 use eframe::egui;

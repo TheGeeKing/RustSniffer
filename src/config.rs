@@ -88,6 +88,8 @@ pub struct Config {
     pub popup_log: bool,
     pub log_warnings: bool,
     // Look
+    /// Names under the icons of the toolbar.
+    pub toolbar_labels: bool,
     pub level_contrast: f32,
     pub border_contrast: f32,
     /// Number of parents highlighted along with the element under the mouse.
@@ -130,6 +132,7 @@ impl Default for Config {
             tooltip_ages: true,
             popup_log: false,
             log_warnings: true,
+            toolbar_labels: true,
             level_contrast: 0.3,
             border_contrast: 0.5,
             halo_levels: 1,

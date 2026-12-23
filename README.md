@@ -66,6 +66,8 @@ rustsniffer load C:\scan.rsnif
 
 ## Settings
 
+The toolbar can show icons with labels (default) or icons only, under **File > Settings > Look**.
+
 Stored in `%APPDATA%\RustSniffer\rustsniffer.toml`. For a portable copy, put a `rustsniffer.toml` next to the program and it is used instead.
 
 ## How sizes are counted
@@ -87,3 +89,7 @@ See the [roadmap](ROADMAP.md) for what comes next.
 ```powershell
 cargo run --release --bin scan -- C:\ [threads]
 ```
+
+## Credits
+
+Toolbar icons: [Phosphor Icons](https://phosphoricons.com) (MIT), through `egui-phosphor`.

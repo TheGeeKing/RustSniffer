@@ -100,6 +100,12 @@ fn behavior(ui: &mut Ui, config: &mut Config) {
 }
 
 fn look(ui: &mut Ui, config: &mut Config) {
+    ui.horizontal(|ui| {
+        ui.label("Toolbar");
+        ui.selectable_value(&mut config.toolbar_labels, true, "Icons with labels");
+        ui.selectable_value(&mut config.toolbar_labels, false, "Icons only");
+    });
+    ui.separator();
     ui.add(Slider::new(&mut config.level_contrast, 0.0..=1.0).text("Level contrast"));
     ui.add(Slider::new(&mut config.border_contrast, 0.0..=1.0).text("Border contrast"));
     ui.checkbox(&mut config.highlight_hover, "Highlight the element under the mouse");
