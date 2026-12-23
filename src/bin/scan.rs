@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         bytes(root.size(SizeMode::Logical))
     );
     println!("hard links  {} not counted twice", count(duplicates as u64));
-    println!("unreadable  {} folders", count(scan.unreadable()));
+    println!("unreadable  {} folders", count(tree.unreadable() as u64));
     println!("tree memory {}", bytes(tree.memory() as u64));
     println!("time        {:.3} s", elapsed.as_secs_f64());
     println!("speed       {} items/s", count((tree.len() as f64 / elapsed.as_secs_f64()) as u64));

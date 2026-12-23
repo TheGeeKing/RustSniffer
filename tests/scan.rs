@@ -1,9 +1,11 @@
 use std::fs;
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use std::time::{Duration, Instant};
 
+use rustsniffer::elevated::{self, Launch};
 use rustsniffer::scan::{Options, Pass, Scan};
 use rustsniffer::tree::{NodeId, ROOT, SizeMode, Tree, flags};
 
@@ -203,6 +205,95 @@ fn live_updates_outlast_the_thread_that_started_them() {
     assert!(scan.is_watching());
     fs::write(dir.0.join("b"), vec![1; 250]).unwrap();
     eventually("create", || size(&scan, "b") == Some(250));
+}
+
+/// Takes the right to list a folder away from everyone, or gives it back.
+fn set_closed(folder: &Path, closed: bool) {
+    let mut command = Command::new("icacls");
+    command.arg(folder);
+    match closed {
+        true => command.args(["/deny", "*S-1-1-0:(RD)"]),
+        false => command.args(["/remove:d", "*S-1-1-0"]),
+    };
+    assert!(command.output().unwrap().status.success());
+}
+
+/// Starts the helper without asking for administrator rights.
+fn launch_helper(pipe: &str) -> std::io::Result<OwnedHandle> {
+    let program = env!("CARGO_BIN_EXE_rustsniffer");
+    Ok(Command::new(program).args([elevated::COMMAND, pipe]).spawn()?.into())
+}
+
+#[test]
+fn closed_folders_are_added_without_a_new_scan() {
+    let dir = TempDir::new("closed");
+    let closed = dir.0.join("closed");
+    fs::create_dir_all(closed.join("deep/er")).unwrap();
+    fs::write(dir.0.join("open"), vec![1; 100]).unwrap();
+    fs::write(closed.join("a"), vec![1; 1000]).unwrap();
+    fs::write(closed.join("deep/er/\u{e9}t\u{e9}"), vec![1; 5000]).unwrap();
+    fs::hard_link(dir.0.join("open"), closed.join("link")).unwrap();
+
+    set_closed(&closed, true);
+    let scan = scan(&dir.0);
+    if scan.unreadable() == 0 {
+        // Administrators read everything, so there is nothing to test.
+        set_closed(&closed, false);
+        return;
+    }
+    assert_eq!((scan.unreadable(), size(&scan, "")), (1, Some(100)));
+    let read = |launch: Launch| {
+        scan.read_closed(launch);
+        eventually("closed folders", || !scan.is_running(Pass::Closed));
+    };
+
+    // Refused, failed and still closed: nothing changes.
+    read(Box::new(|_| Err(std::io::Error::from_raw_os_error(1223))));
+    assert_eq!((scan.unreadable(), scan.log_total()), (1, 1));
+    read(Box::new(|_| Ok(Command::new("whoami").spawn()?.into())));
+    assert_eq!((scan.unreadable(), scan.log_total()), (1, 2));
+    read(Box::new(launch_helper));
+    assert_eq!((scan.unreadable(), size(&scan, "")), (1, Some(100)));
+
+    // The helper has rights that the scan did not have.
+    set_closed(&closed, false);
+    read(Box::new(launch_helper));
+    assert_eq!((scan.unreadable(), size(&scan, "")), (0, Some(6100)));
+    assert_eq!(size(&scan, r"closed\deep\er"), Some(5000));
+    assert_eq!(size(&scan, r"closed\link"), Some(0));
+
+    // A new scan keeps what is known, and offers to read it again.
+    set_closed(&closed, true);
+    scan.rescan();
+    scan.wait();
+    assert_eq!((scan.unreadable(), size(&scan, "")), (1, Some(6100)));
+    set_closed(&closed, false);
+}
+
+#[test]
+fn stopping_keeps_unread_folders_closed() {
+    let dir = TempDir::new("closed-stop");
+    let folders: Vec<_> = (0..3).map(|i| dir.0.join(format!("closed{i}"))).collect();
+    for folder in &folders {
+        fs::create_dir(folder).unwrap();
+        set_closed(folder, true);
+    }
+    let scan = scan(&dir.0);
+    let expected = scan.unreadable();
+    let (allow, prompt) = std::sync::mpsc::channel::<()>();
+    scan.read_closed(Box::new(move |pipe| {
+        let _ = prompt.recv();
+        launch_helper(pipe)
+    }));
+    if expected > 0 {
+        assert!(scan.is_running(Pass::Closed));
+    }
+    scan.stop(Pass::Closed);
+    folders.iter().for_each(|folder| set_closed(folder, false));
+    drop(allow);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!scan.is_running(Pass::Closed));
+    assert_eq!(scan.unreadable(), expected);
 }
 
 #[test]

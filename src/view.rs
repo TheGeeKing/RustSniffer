@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Pos2, ProgressBar, RichText, TextEdit, Ui};
 use rustsniffer::config::{Config, Style};
+use rustsniffer::elevated;
 use rustsniffer::filter::{Filter, Filtered, TAG_NAMES};
 use rustsniffer::format::{bytes, count};
 use rustsniffer::scan::{Pass, Scan};
@@ -53,6 +54,7 @@ pub struct View {
     pub touched: bool,
     last_pointer: Instant,
     was_scanning: bool,
+    is_admin: bool,
 }
 
 /// Where a window of a single view opens.
@@ -96,6 +98,7 @@ impl View {
             touched: false,
             last_pointer: Instant::now(),
             was_scanning: true,
+            is_admin: elevated::is_admin(),
         }
     }
 
@@ -136,7 +139,7 @@ impl View {
             let scanned = self.scan.tree().node(ROOT).size(SizeMode::OnDisk);
             let used = space.total.saturating_sub(space.free).max(1);
             Activity::Progress((scanned as f32 / used as f32).min(1.0))
-        } else if self.scan.is_running(Pass::Folder) {
+        } else if self.scan.is_running(Pass::Folder) || self.scan.is_running(Pass::Closed) {
             Activity::Busy
         } else {
             Activity::Idle
@@ -327,7 +330,9 @@ impl View {
         });
         self.status_bar(ui, settings.config);
 
-        let scanning = self.scan.is_running(Pass::Full) || self.scan.is_running(Pass::Folder);
+        let scanning = [Pass::Full, Pass::Folder, Pass::Closed]
+            .into_iter()
+            .any(|pass| self.scan.is_running(pass));
         if ui.input(|i| i.pointer.velocity() != egui::Vec2::ZERO || i.pointer.any_down()) {
             self.last_pointer = Instant::now();
         }
@@ -537,6 +542,22 @@ impl View {
         }
     }
 
+    fn closed_folders_button(&self, ui: &mut Ui) {
+        if self.scan.is_running(Pass::Closed) {
+            ui.spinner();
+            if ui.small_button("Stop").on_hover_text("Stop reading closed folders").clicked() {
+                self.scan.stop(Pass::Closed);
+            }
+        } else if !self.scan.is_running(Pass::Full) && self.scan.can_read_closed() && !self.is_admin
+        {
+            let button = ui.small_button(format!("{SHIELD} Read as administrator"));
+            let hint = "Adds only these folders, without a new scan. Windows asks first.";
+            if button.on_hover_text(hint).clicked() {
+                self.scan.read_closed(Box::new(elevated::launch_as_admin));
+            }
+        }
+    }
+
     fn status_bar(&self, ui: &mut Ui, config: &Config) {
         let (size, files, tagged) = {
             let tree = self.scan.tree();
@@ -571,9 +592,9 @@ impl View {
                 let unreadable = self.scan.unreadable();
                 if unreadable > 0 {
                     ui.separator();
-                    ui.label(format!("{} folders not readable", count(unreadable))).on_hover_text(
-                        "Run as administrator to include them. The log has the list.",
-                    );
+                    ui.label(format!("{} folders not readable", count(unreadable)))
+                        .on_hover_text("Windows keeps them closed. The log has the list.");
+                    self.closed_folders_button(ui);
                 }
                 ui.separator();
                 if self.scan.missed_changes() {
@@ -588,6 +609,9 @@ impl View {
         });
     }
 }
+
+/// The shield that Windows shows on everything that asks for administrator rights.
+const SHIELD: &str = "🛡";
 
 pub fn filter_help(ui: &mut Ui) {
     egui::Grid::new("filter help").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {

@@ -19,6 +19,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::drives::{self, Space};
+use crate::elevated::{self, Helper, Launch};
 use crate::tree::{Entry, Listing, NodeId, ROOT, Tree, flags, same_name};
 use crate::watch::Watcher;
 use crate::win::{self, DirBuffer, FileInfo};
@@ -38,7 +39,11 @@ pub enum Pass {
     Live = 1,
     /// The whole root.
     Full = 2,
+    /// Folders that need administrator rights, read by a helper process.
+    Closed = 3,
 }
+
+const PASSES: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -69,11 +74,11 @@ struct Job {
 
 #[derive(Default)]
 struct Queue {
-    jobs: [Vec<Job>; 3],
+    jobs: [Vec<Job>; PASSES],
     /// Directories queued or being read, per pass. A pass ends at zero.
-    pending: [usize; 3],
+    pending: [usize; PASSES],
     /// Bumped when a pass is stopped, so running jobs know to give up.
-    generation: [u64; 3],
+    generation: [u64; PASSES],
     shutdown: bool,
 }
 
@@ -90,7 +95,6 @@ pub(crate) struct Shared {
     stream_cluster: Option<u64>,
     log: Mutex<VecDeque<LogEntry>>,
     log_total: AtomicU64,
-    unreadable: AtomicU64,
     timing: Mutex<(Instant, Option<Duration>)>,
     /// Called after live changes and at the end of a pass.
     notify: Mutex<Option<Notify>>,
@@ -180,12 +184,12 @@ impl Scan {
         if self.is_snapshot {
             return;
         }
+        self.stop(Pass::Closed);
         self.stop(Pass::Full);
         if let Some(seen) = &self.shared.seen_files {
             seen.clear();
         }
         self.shared.refreshed.lock().unwrap().clear();
-        self.shared.unreadable.store(0, Ordering::Relaxed);
         self.shared.missed_changes.store(false, Ordering::Relaxed);
         *self.shared.timing.lock().unwrap() = (Instant::now(), None);
         self.shared.push(ROOT, self.shared.root.clone(), Pass::Full);
@@ -202,14 +206,8 @@ impl Scan {
     }
 
     pub fn stop(&self, pass: Pass) {
-        let mut queue = self.shared.queue.lock().unwrap();
-        let i = pass as usize;
-        if queue.pending[i] > 0 {
-            queue.jobs[i].clear();
-            queue.pending[i] = 0;
-            queue.generation[i] += 1;
-            self.shared.finish(&queue, pass);
-        }
+        let generation = self.shared.queue.lock().unwrap().generation[pass as usize];
+        self.shared.stop(pass, generation);
     }
 
     pub fn is_running(&self, pass: Pass) -> bool {
@@ -231,9 +229,40 @@ impl Scan {
         finished.unwrap_or_else(|| started.elapsed())
     }
 
-    /// Number of folders the last full pass could not read, usually for lack of rights.
+    /// Number of folders that could not be read, usually for lack of rights.
     pub fn unreadable(&self) -> u64 {
-        self.shared.unreadable.load(Ordering::Relaxed)
+        self.tree().unreadable() as u64
+    }
+
+    /// Whether a helper with more rights could read what is missing.
+    pub fn can_read_closed(&self) -> bool {
+        // Over a network, administrator rights on this computer do not help.
+        !self.is_snapshot && !self.remote && self.unreadable() > 0
+    }
+
+    /// Reads the folders that could not be read, and everything in them, through
+    /// a helper process. Does nothing during a full pass.
+    pub fn read_closed(&self, launch: Launch) {
+        if !self.can_read_closed() || self.is_running(Pass::Full) || self.is_running(Pass::Closed) {
+            return;
+        }
+        let folders: Vec<(NodeId, Vec<u16>)> = {
+            let tree = self.tree();
+            let path = |id| win::extended_path(Path::new(&tree.path(id)));
+            tree.unreadable_folders().into_iter().map(|id| (id, path(id))).collect()
+        };
+        let generation = self.shared.queue.lock().unwrap().generation[Pass::Closed as usize];
+        for (id, path) in folders {
+            self.shared.push(id, path, Pass::Closed);
+        }
+        let shared = Arc::clone(&self.shared);
+        let thread = thread::Builder::new()
+            .name("closed folders".into())
+            .spawn(move || read_closed(&shared, launch, generation));
+        if let Err(error) = thread {
+            self.shared.log(format!("Cannot read closed folders: {error}"));
+            self.stop(Pass::Closed);
+        }
     }
 
     pub fn space(&self) -> Option<Space> {
@@ -289,7 +318,6 @@ impl Shared {
             stream_cluster,
             log: Mutex::default(),
             log_total: AtomicU64::new(0),
-            unreadable: AtomicU64::new(0),
             timing: Mutex::new((Instant::now(), None)),
             missed_changes: AtomicBool::new(false),
             notify: Mutex::default(),
@@ -317,13 +345,44 @@ impl Shared {
         self.wake.notify_all();
     }
 
+    /// Ends a pass, unless that already happened.
+    fn stop(&self, pass: Pass, generation: u64) {
+        let mut queue = self.queue.lock().unwrap();
+        let i = pass as usize;
+        if queue.pending[i] > 0 && queue.generation[i] == generation {
+            let left = std::mem::take(&mut queue.jobs[i]);
+            if pass == Pass::Closed {
+                self.keep_closed(left.iter().map(|job| job.node));
+            }
+            queue.pending[i] = 0;
+            queue.generation[i] += 1;
+            self.finish(&queue, pass);
+        }
+    }
+
+    /// Marks folders that the helper did not get to, so they can be read later.
+    fn keep_closed(&self, folders: impl Iterator<Item = NodeId>) {
+        let mut tree = self.tree.lock().unwrap();
+        folders.for_each(|id| tree.set_unreadable(id, true));
+    }
+
+    /// Next folder for the helper. `None` once the pass is over.
+    fn next_closed(&self, generation: u64) -> Option<Job> {
+        let mut queue = self.queue.lock().unwrap();
+        let i = Pass::Closed as usize;
+        let is_current = !queue.shutdown && queue.generation[i] == generation;
+        is_current.then(|| queue.jobs[i].pop()).flatten()
+    }
+
     fn next_job(&self) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap();
         loop {
             if queue.shutdown {
                 return None;
             }
-            if let Some(job) = queue.jobs.iter_mut().find_map(Vec::pop) {
+            // The threads here cannot read closed folders.
+            let readable = &mut queue.jobs[..Pass::Closed as usize];
+            if let Some(job) = readable.iter_mut().find_map(Vec::pop) {
                 return Some(job);
             }
             queue = self.wake.wait(queue).unwrap();
@@ -340,6 +399,9 @@ impl Shared {
         let mut queue = self.queue.lock().unwrap();
         let i = job.pass as usize;
         if queue.generation[i] != job.generation {
+            if job.pass == Pass::Closed {
+                self.keep_closed(subdirs.map(|(node, _)| node));
+            }
             return;
         }
         let added = subdirs.len();
@@ -383,8 +445,10 @@ impl Shared {
         if seen.insert(info.file_id) {
             return false;
         }
-        // Outside a full pass, the file itself may be the one already seen.
-        pass == Pass::Full || matches!(win::stat(&path()), Ok(Some((_, links))) if links > 1)
+        // Later on, the file itself may be the one already seen. Closed folders
+        // are read for the first time, and `stat` would fail on their files.
+        matches!(pass, Pass::Full | Pass::Closed)
+            || matches!(win::stat(&path()), Ok(Some((_, links))) if links > 1)
     }
 
     /// Builds the entry for a listed or changed item. Also returns whether its
@@ -583,23 +647,64 @@ fn worker(shared: &Shared) {
             true
         });
 
-        {
-            let mut tree = shared.tree.lock().unwrap();
-            // A directory can fail halfway through; keep whatever was read.
-            let complete = result.is_ok() && !stopped;
-            tree.merge(job.node, &listing, complete, job.pass != Pass::Full, &mut ids);
-            tree.set_unreadable(job.node, result.is_err());
-        }
-        if let Err(error) = result {
-            shared.unreadable.fetch_add(1, Ordering::Relaxed);
-            shared.log(format!("Cannot read {}: {error}", display(&job.path)));
-        }
-        if ids.is_empty() {
-            // Empty, or the folder was removed meanwhile.
-            subdirs.clear();
-        }
-        shared.complete(&job, subdirs.drain(..).map(|(i, path)| (ids[i], path)));
+        store(shared, &job, result, stopped, &listing, &mut subdirs, &mut ids);
     }
+}
+
+/// Puts what was read of a folder in the tree, and queues its subfolders.
+fn store(
+    shared: &Shared,
+    job: &Job,
+    result: io::Result<()>,
+    stopped: bool,
+    listing: &Listing,
+    subdirs: &mut Vec<(usize, Vec<u16>)>,
+    ids: &mut Vec<NodeId>,
+) {
+    {
+        let mut tree = shared.tree.lock().unwrap();
+        // A directory can fail halfway through; keep whatever was read.
+        let complete = result.is_ok() && !stopped;
+        tree.merge(job.node, listing, complete, job.pass != Pass::Full, ids);
+        tree.set_unreadable(job.node, result.is_err());
+    }
+    if let Err(error) = result {
+        shared.log(format!("Cannot read {}: {error}", display(&job.path)));
+    }
+    if ids.is_empty() {
+        // Empty, or the folder was removed meanwhile.
+        subdirs.clear();
+    }
+    shared.complete(job, subdirs.drain(..).map(|(i, path)| (ids[i], path)));
+}
+
+/// Serves the closed folders from one helper process.
+fn read_closed(shared: &Shared, launch: Launch, generation: u64) {
+    if let Err(error) = try_read_closed(shared, launch, generation) {
+        // The user knows about a prompt they refused.
+        if !elevated::is_refusal(&error) {
+            shared.log(format!("Reading closed folders as administrator failed: {error}"));
+        }
+        shared.stop(Pass::Closed, generation);
+    }
+}
+
+fn try_read_closed(shared: &Shared, launch: Launch, generation: u64) -> io::Result<()> {
+    let mut helper = Helper::start(launch)?;
+    let mut listing = Listing::default();
+    let mut subdirs = Vec::new();
+    let mut ids = Vec::new();
+    while let Some(job) = shared.next_closed(generation) {
+        listing.clear();
+        subdirs.clear();
+        let result = helper.read_dir(&job.path, |name, info| {
+            add_entry(shared, &job, name, info, &mut listing, &mut subdirs);
+        })?;
+        if shared.is_current(&job) {
+            store(shared, &job, result, false, &listing, &mut subdirs, &mut ids);
+        }
+    }
+    Ok(())
 }
 
 fn add_entry(

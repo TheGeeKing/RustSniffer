@@ -12,9 +12,18 @@ mod task;
 mod view;
 
 use eframe::egui;
+use rustsniffer::elevated;
 
 fn main() -> eframe::Result {
-    let commands = cli::parse(cli::arguments());
+    let arguments = cli::arguments();
+    if let [command, pipe] = &arguments[..]
+        && command == elevated::COMMAND
+    {
+        // Errors show up at the other end, as a closed pipe.
+        let _ = elevated::serve(pipe);
+        return Ok(());
+    }
+    let commands = cli::parse(arguments);
     rustsniffer::win::enable_backup_privilege();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

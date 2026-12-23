@@ -173,6 +173,8 @@ impl Listing {
 pub struct Tree {
     nodes: Vec<Node>,
     names: String,
+    /// Number of folders marked as unreadable.
+    unreadable: u32,
     /// Bumped on every change, so views know when to lay out again.
     pub revision: u64,
     /// Bumped when `changes` alone cannot bring a filtered view up to date.
@@ -188,6 +190,7 @@ impl Tree {
         let mut tree = Self {
             nodes: Vec::new(),
             names: String::new(),
+            unreadable: 0,
             revision: 0,
             epoch: 0,
             changes: Vec::new(),
@@ -237,6 +240,7 @@ impl Tree {
         u32::try_from(self.names.len()).expect("name pool full");
         let len = u16::try_from(name.len()).expect("name too long");
         self.nodes.push(Node::new(entry, start, len, parent));
+        self.unreadable += (entry.flags & flags::UNREADABLE != 0) as u32;
         id
     }
 
@@ -286,6 +290,8 @@ impl Tree {
         node.set(entry);
         let new = *node;
         if old.is_dir() {
+            // Seeing a folder in its parent does not make it readable.
+            self.nodes[id as usize].flags |= old.flags & flags::UNREADABLE;
             // Folder dates and attributes are not used by filters.
             return;
         }
@@ -328,7 +334,9 @@ impl Tree {
             -(node.files as i32),
         );
         for id in self.subtree(id) {
-            self.nodes[id as usize].flags |= flags::REMOVED;
+            let node = &mut self.nodes[id as usize];
+            node.flags |= flags::REMOVED;
+            self.unreadable -= (node.flags & flags::UNREADABLE != 0) as u32;
             self.log_change(id);
         }
         self.revision += 1;
@@ -412,10 +420,32 @@ impl Tree {
 
     pub fn set_unreadable(&mut self, dir: NodeId, unreadable: bool) {
         let node = &mut self.nodes[dir as usize];
-        if (node.flags & flags::UNREADABLE != 0) != unreadable {
+        if !node.is_removed() && (node.flags & flags::UNREADABLE != 0) != unreadable {
             node.flags ^= flags::UNREADABLE;
+            if unreadable {
+                self.unreadable += 1;
+            } else {
+                self.unreadable -= 1;
+            }
             self.revision += 1;
         }
+    }
+
+    /// Number of folders whose contents could not be read.
+    pub fn unreadable(&self) -> u32 {
+        self.unreadable
+    }
+
+    /// Folders that could not be read, without those inside another one.
+    pub fn unreadable_folders(&self) -> Vec<NodeId> {
+        let closed = |id: NodeId| {
+            self.node(id).flags & (flags::UNREADABLE | flags::REMOVED) == flags::UNREADABLE
+        };
+        let outermost = |&id: &NodeId| {
+            let above = std::iter::successors(self.node(id).parent(), |&id| self.node(id).parent());
+            closed(id) && !above.into_iter().any(closed)
+        };
+        (0..self.nodes.len() as NodeId).filter(outermost).collect()
     }
 
     pub fn set_tag(&mut self, id: NodeId, tag: u8) {

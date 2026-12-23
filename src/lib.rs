@@ -5,6 +5,7 @@ compile_error!("rustsniffer only supports Windows");
 
 pub mod config;
 pub mod drives;
+pub mod elevated;
 pub mod export;
 pub mod filter;
 pub mod format;

@@ -14,6 +14,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 - Free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views, as tabs, side by side or in windows of their own. Views on the same drive share one scan.
 - The Explorer context menu on any element
+- Folders that need administrator rights can be added afterwards, without a new scan
 - Snapshots of a scan to open later, and lists written by `du -a`
 - Text reports with editable templates and a preview
 - Optional scan of NTFS alternate data streams
@@ -72,7 +73,7 @@ Stored in `%APPDATA%\RustSniffer\rustsniffer.toml`. For a portable copy, put a `
 - **On disk** is the allocated space, so compressed, sparse and cloud-only files count for what they really use. **Logical** is the file length.
 - On NTFS, a file with several hard links counts once, under whichever link is read first. If that link is deleted while the scan is open, the others count as zero until the next scan.
 - Junctions and symbolic links are listed but not followed.
-- Folders you have no right to read count as zero. Run as administrator to include most of them.
+- Folders you have no right to read count as zero until you choose **Read as administrator** in the status bar. This adds them to the open scan through a helper process, which Windows asks you to allow and which exits when it is done. A new scan keeps their last known sizes. Their alternate data streams are not listed, and changes inside them do not show up live.
 
 ## Differences from SpaceSniffer
 
