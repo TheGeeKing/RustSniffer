@@ -12,7 +12,7 @@ use rustsniffer::config::Config;
 use rustsniffer::format;
 use rustsniffer::scan::{Options, Pass, Scan};
 use rustsniffer::snapshot;
-use rustsniffer::tree::{CASE_MATTERS, NodeId, same_name};
+use rustsniffer::tree::{CASE_MATTERS, NodeId, ROOT, same_name};
 
 use crate::cli::{self, Commands, Request, Source};
 use crate::map::{self, Action};
@@ -42,6 +42,15 @@ struct OpenMenu {
     menu: Menu,
 }
 
+/// A file or folder on its way to the trash.
+#[cfg(unix)]
+struct Trashing {
+    scan: Arc<Scan>,
+    /// The folder it was in.
+    folder: NodeId,
+    task: Option<Task<Result<(), String>>>,
+}
+
 pub struct App {
     views: Vec<View>,
     next_id: u64,
@@ -60,6 +69,8 @@ pub struct App {
     /// View whose own window shows the export dialog, if not the main window.
     report_in: Option<u64>,
     menu: Option<OpenMenu>,
+    #[cfg(unix)]
+    trashing: Vec<Trashing>,
     log: Vec<(SystemTime, String)>,
     log_open: bool,
     /// Entries seen when the log was last looked at.
@@ -109,6 +120,8 @@ impl App {
             report: None,
             report_in: None,
             menu: None,
+            #[cfg(unix)]
+            trashing: Vec::new(),
             log: Vec::new(),
             log_open: false,
             log_seen: 0,
@@ -618,7 +631,11 @@ impl App {
                 None => path,
             }
         };
-        self.menu = Some(OpenMenu { view, node, menu: Menu::open(ctx, path, !scan.is_snapshot) });
+        self.menu = Some(OpenMenu {
+            view,
+            node,
+            menu: Menu::open(ctx, path, !scan.is_snapshot, node == ROOT),
+        });
     }
 
     fn poll_menu(&mut self, ctx: &Context) {
@@ -634,9 +651,31 @@ impl App {
         match (choice, view) {
             (Choice::Zoom, Some(view)) => view.zoom_to(node),
             (Choice::CopyPath, Some(view)) => ctx.copy_text(view.scan.tree().path(node)),
+            #[cfg(unix)]
+            (Choice::Trash(path), Some(view)) => {
+                let scan = Arc::clone(&view.scan);
+                let folder = scan.tree().node(node).parent().unwrap_or(ROOT);
+                let task = Task::new(ctx, move || crate::shell::move_to_trash(&path));
+                self.trashing.push(Trashing { scan, folder, task: Some(task) });
+            }
             (Choice::Failed(error), _) => self.report_error(format!("Menu: {error}")),
             _ => {}
         }
+    }
+
+    #[cfg(unix)]
+    fn poll_trash(&mut self) {
+        let mut errors = Vec::new();
+        self.trashing.retain_mut(|trashing| {
+            match poll(&mut trashing.task) {
+                // Live updates may be off, or not cover this folder.
+                Some(Ok(())) => trashing.scan.rescan_folder(trashing.folder),
+                Some(Err(error)) => errors.push(error),
+                None => {}
+            }
+            trashing.task.is_some()
+        });
+        errors.into_iter().for_each(|error| self.report_error(error));
     }
 
     /// Writes reports asked for on the command line, one at a time.
@@ -843,6 +882,8 @@ impl App {
         let ctx = ui.ctx().clone();
         #[cfg(windows)]
         self.poll_menu(&ctx);
+        #[cfg(unix)]
+        self.poll_trash();
         self.accept_drops(&ctx);
         self.handle_keys(&ctx, self.active);
 
@@ -1175,7 +1216,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn menu_opens_closes_and_zooms() {
+    fn menu_zooms_and_asks_before_moving_to_the_trash() {
         let dir = TempDir::new("menu");
         let mut h = Harness::new(&["scan", &dir.path("")]);
         h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
@@ -1196,6 +1237,15 @@ mod tests {
         h.key(Key::Escape, Modifiers::NONE);
         assert!(h.app.menu.is_none());
 
+        open(&mut h);
+        h.click("Move to trash...");
+        (0..5).for_each(|_| h.frame(vec![]));
+        assert!(h.shows("Move to trash?") && h.app.trashing.is_empty());
+        h.click("Cancel");
+        assert!(h.app.menu.is_none() && h.app.trashing.is_empty());
+        assert!(Path::new(&dir.path("music")).join("song.mp3").exists());
+
+        (0..5).for_each(|_| h.frame(vec![]));
         open(&mut h);
         let root = h.app.views[0].root;
         h.click("Zoom here");

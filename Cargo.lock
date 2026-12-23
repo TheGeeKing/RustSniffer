@@ -2899,6 +2899,7 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "notify",
+ "objc2-foundation 0.3.2",
  "rfd",
  "rustix 1.1.7",
  "serde",

@@ -42,7 +42,7 @@ pub struct Menu(Option<Task<Choice>>);
 
 impl Menu {
     /// Opens the menu at the mouse. `is_live` adds the commands of Explorer.
-    pub fn open(ctx: &Context, path: String, is_live: bool) -> Self {
+    pub fn open(ctx: &Context, path: String, is_live: bool, _is_root: bool) -> Self {
         let ctx = ctx.clone();
         let choice = show_menu(path, is_live, move || ctx.request_repaint());
         Self(Some(Task::from_receiver(choice)))
