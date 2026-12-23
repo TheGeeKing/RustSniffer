@@ -11,7 +11,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 
 - Shows results while scanning, and follows changes on disk afterwards. Changed elements blink.
 - Filters by name, folder, size, age, attributes, file type and color tag
-- Free space, and space that was not scanned or not accessible
+- Free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views, as tabs or side by side. Views on the same drive share one scan.
 - The Explorer context menu on any element
 - Snapshots of a scan to open later, and lists written by `du -a`

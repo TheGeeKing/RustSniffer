@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
-    Color32, FontId, Painter, PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    pos2, vec2,
+    Color32, FontId, Painter, PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    TextWrapMode, Ui, pos2, vec2,
 };
 use rustsniffer::config::{Color, Config, Style, extension};
 use rustsniffer::filter::Filtered;
@@ -17,6 +17,8 @@ use rustsniffer::treemap;
 /// Blocks that stand for space instead of files.
 const FREE: NodeId = NodeId::MAX - 1;
 const UNKNOWN: NodeId = NodeId::MAX - 2;
+/// Room of elements that are too small to draw.
+const HIDDEN: NodeId = NodeId::MAX - 3;
 
 const PADDING: f32 = 3.0;
 /// Smallest folder box whose contents are shown.
@@ -234,25 +236,34 @@ impl Map {
         let mut total = input.size(tree, id);
         let mut spaces = Vec::new();
         if depth == 0 {
-            spaces.extend(input.free.map(|size| (size, FREE)));
             spaces.extend(input.unknown.map(|size| (size, UNKNOWN)));
+            spaces.extend(input.free.map(|size| (size, FREE)));
             total += spaces.iter().map(|s| s.0).sum::<u64>();
         }
         let min_area = (config.min_element * config.min_element) as f64;
         let min_size = total as f64 * min_area / inner.area().max(1.0) as f64;
 
         // Drop invisible items before sorting: folders can hold 100k files.
+        let is_visible = |&(size, _): &(u64, NodeId)| size > 0 && size as f64 >= min_size;
         let mut children: Vec<(u64, NodeId)> = tree
             .children(id)
             .map(|child| (input.size(tree, child), child))
-            .chain(spaces)
-            .filter(|&(size, _)| size > 0 && size as f64 >= min_size)
+            .filter(is_visible)
             .collect();
-        if children.is_empty() {
+        spaces.retain(is_visible);
+        if children.is_empty() && spaces.is_empty() {
             return;
         }
         if config.sort {
             children.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
+        if !spaces.is_empty() {
+            // The last one ends up in the bottom right corner, whatever its
+            // size, as long as everything before it is accounted for.
+            let shown: u64 = children.iter().chain(&spaces).map(|c| c.0).sum();
+            let hidden = total.saturating_sub(shown);
+            children.extend((hidden > 0).then_some((hidden, HIDDEN)));
+            children.extend(spaces);
         }
         self.blocks[index].open = true;
 
@@ -265,7 +276,7 @@ impl Map {
         let min_side = (config.min_element / 2.0).max(1.0);
         for ((size, child), r) in children.into_iter().zip(rects) {
             let rect = Rect::from_min_size(pos2(r.x, r.y), vec2(r.w, r.h)).shrink(0.5);
-            if rect.width() < min_side || rect.height() < min_side {
+            if child == HIDDEN || rect.width() < min_side || rect.height() < min_side {
                 continue;
             }
             if child >= UNKNOWN {
@@ -433,6 +444,7 @@ impl Map {
         }
         if id >= UNKNOWN {
             response.on_hover_ui_at_pointer(|ui| {
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                 ui.strong(if id == FREE { "Free space" } else { "Not scanned or not accessible" });
                 let size = if id == FREE { input.free } else { input.unknown };
                 ui.label(format::bytes(size.unwrap_or(0)));
@@ -757,6 +769,23 @@ mod tests {
         assert!((0.4..0.5).contains(&ratio), "{ratio}");
         h.click(free.center(), PointerButton::Secondary);
         assert_eq!((h.map.selected, &h.action), (None, &None));
+    }
+
+    #[test]
+    fn free_space_stays_in_the_bottom_right_corner() {
+        for free in [30, 100, 700, 5_000, 100_000] {
+            let mut h = Harness::new();
+            // Too small to draw, which leaves a gap somewhere.
+            for _ in 0..200 {
+                h.tree.insert(ROOT, "tiny", &file(1));
+            }
+            h.config.min_element = 20.0;
+            h.free = Some(free);
+            h.settle();
+            let corner = h.map.shown[&FREE].max;
+            let distance = (SCREEN.max - corner).length();
+            assert!(distance < 8.0, "{free}: {corner:?}");
+        }
     }
 
     #[test]
