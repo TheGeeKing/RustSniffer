@@ -25,11 +25,11 @@ use rustsniffer::elevated;
 fn main() -> eframe::Result {
     let arguments = cli::arguments();
     #[cfg(windows)]
-    if let [command, pipe] = &arguments[..]
+    if let [command, rest @ ..] = &arguments[..]
         && command == elevated::COMMAND
     {
         // Errors show up at the other end, as a closed pipe.
-        let _ = elevated::serve(pipe);
+        let _ = elevated::serve(rest);
         return Ok(());
     }
     let commands = cli::parse(arguments);
