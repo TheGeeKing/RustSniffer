@@ -505,7 +505,7 @@ pub fn write(
 
 impl<W: Write> Writer<'_, W> {
     fn item(&self, tree: &Tree, id: NodeId) -> Item {
-        let node = *tree.node(id);
+        let node = tree.node(id);
         let totals = match &self.filtered {
             Some(filtered) => filtered.get(id),
             None => Totals {

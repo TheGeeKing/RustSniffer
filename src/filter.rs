@@ -426,12 +426,12 @@ impl Filtered {
         let name = tree.name(id);
         // The root is a whole path, but only its last part is a folder name.
         let name = if id == 0 { name.rsplit('\\').next().unwrap_or(name) } else { name };
-        let state = self.filter.state(name, node, inherited);
+        let state = self.filter.state(name, &node, inherited);
         self.states[id as usize] = state;
         if node.is_dir() {
             return;
         }
-        let new = if !node.is_removed() && self.filter.matches(name, node, state) {
+        let new = if !node.is_removed() && self.filter.matches(name, &node, state) {
             Totals {
                 on_disk: node.size(SizeMode::OnDisk),
                 logical: node.size(SizeMode::Logical),
