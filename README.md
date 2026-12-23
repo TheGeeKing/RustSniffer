@@ -2,6 +2,19 @@
 
 A fast disk space visualizer for Windows, Linux and macOS, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer, or a sortable tree next to a map of all files, in the spirit of WinDirStat.
 
+![Folders as nested boxes, with free space in the bottom right corner](docs/boxes.png)
+
+![A sortable folder tree beside a map of all files, colored by file type](docs/tree-beside.png)
+
+<details>
+<summary>The other two tree layouts</summary>
+
+![The tree and the list of file types above the map](docs/tree-classic.png)
+
+![The tree in a sidebar with tabs for folders and file types](docs/tree-sidebar.png)
+
+</details>
+
 ## Install
 
 Download the file for your system from the [releases](../../releases) and unpack it.
@@ -119,7 +132,7 @@ cargo run --release --bin scan -- C:\ [threads]
 pwsh scripts/screenshots.ps1
 ```
 
-Takes pictures of every layout into `docs`. They show a made-up drive from `examples/mock.rs`, never real files.
+This retakes the pictures above and saves them in `docs`. They show a made-up drive from `examples/mock.rs`, never real files.
 
 ## Releases
 
