@@ -508,7 +508,6 @@ impl View {
                 if tool(ui, self.detail > 1, icons::SQUARE, BLUE, "Less", hint) {
                     self.change_detail(-1);
                 }
-                toolbar::number(ui, self.detail, "Levels shown", labels);
                 let hint = "More detail (Ctrl +)";
                 if tool(ui, self.detail < MAX_DETAIL, icons::GRID_NINE, BLUE, "More", hint) {
                     self.change_detail(1);

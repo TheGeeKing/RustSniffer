@@ -1,8 +1,8 @@
 //! Buttons of the toolbar: a drawn icon, with its name below or on hover.
 
 use eframe::egui::{
-    self, Align2, Color32, Context, FontDefinitions, FontFamily, FontId, Role, Sense, TextStyle,
-    Ui, WidgetInfo, vec2,
+    self, Align2, Color32, Context, FontDefinitions, FontFamily, FontId, Role, Sense, Ui,
+    WidgetInfo, vec2,
 };
 
 pub use egui_phosphor::fill as icons;
@@ -106,13 +106,4 @@ pub fn separator(ui: &mut Ui, labels: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(9.0, height(labels)), Sense::hover());
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter().vline(rect.center().x, rect.shrink2(vec2(0.0, 5.0)).y_range(), stroke);
-}
-
-/// Number between two buttons.
-pub fn number(ui: &mut Ui, value: u16, hint: &str, labels: bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(18.0, height(labels)), Sense::hover());
-    let font = TextStyle::Body.resolve(ui.style());
-    let color = ui.visuals().text_color();
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, value, font, color);
-    response.on_hover_text(hint);
 }
