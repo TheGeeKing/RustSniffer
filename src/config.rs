@@ -1,7 +1,8 @@
 //! User settings, stored as a readable TOML file.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::{env, fmt, fs, io};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -238,11 +239,18 @@ impl Config {
 /// Next to the program if a file is already there (portable use), otherwise in
 /// the user's application data.
 pub fn path() -> PathBuf {
-    let portable = env::current_exe().ok().map(|exe| exe.with_file_name(FILE_NAME));
+    let portable = program().map(|program| program.with_file_name(FILE_NAME));
     match portable {
         Some(path) if path.exists() => path,
         _ => data_dir().unwrap_or_default().join("RustSniffer").join(FILE_NAME),
     }
+}
+
+/// The file of this program, where it was at the start. Some systems notice when
+/// it is moved.
+pub fn program() -> Option<&'static Path> {
+    static PROGRAM: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_exe().ok());
+    PROGRAM.as_deref()
 }
 
 /// Where programs keep their settings on this system.
