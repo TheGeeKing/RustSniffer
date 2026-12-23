@@ -1,0 +1,22 @@
+[package]
+name = "rustsniffer"
+version = "0.1.0"
+edition = "2024"
+description = "Fast disk space visualizer for Windows"
+default-run = "rustsniffer"
+
+[dependencies]
+eframe = "0.38.1"
+rfd = "0.18.0"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
