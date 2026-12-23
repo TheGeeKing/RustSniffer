@@ -58,6 +58,8 @@ pub struct LogEntry {
     pub text: String,
 }
 
+type Notify = Box<dyn Fn() + Send>;
+
 struct Job {
     node: NodeId,
     path: Vec<u16>,
@@ -90,6 +92,8 @@ pub(crate) struct Shared {
     log_total: AtomicU64,
     unreadable: AtomicU64,
     timing: Mutex<(Instant, Option<Duration>)>,
+    /// Called after live changes and at the end of a pass.
+    notify: Mutex<Option<Notify>>,
     /// Set by the watcher when Windows dropped change notifications.
     pub(crate) missed_changes: AtomicBool,
 }
@@ -159,6 +163,12 @@ impl Scan {
             remote: true,
             watcher: None,
         }
+    }
+
+    /// Sets a function to call when there is something new to show. It may be
+    /// called with internal locks held, so it must not use the scan.
+    pub fn on_change(&self, notify: impl Fn() + Send + 'static) {
+        *self.shared.notify.lock().unwrap() = Some(Box::new(notify));
     }
 
     pub fn tree(&self) -> MutexGuard<'_, Tree> {
@@ -282,6 +292,7 @@ impl Shared {
             unreadable: AtomicU64::new(0),
             timing: Mutex::new((Instant::now(), None)),
             missed_changes: AtomicBool::new(false),
+            notify: Mutex::default(),
         }
     }
 
@@ -355,6 +366,13 @@ impl Shared {
             timing.1 = Some(timing.0.elapsed());
         }
         self.wake.notify_all();
+        self.changed();
+    }
+
+    fn changed(&self) {
+        if let Some(notify) = &*self.notify.lock().unwrap() {
+            notify();
+        }
     }
 
     /// Whether a file's data is already counted through another hard link.
@@ -441,6 +459,8 @@ impl Shared {
                 }
                 remove_streams(&mut tree, id);
                 tree.remove(id);
+                drop(tree);
+                self.changed();
             }
             return;
         };
@@ -496,6 +516,7 @@ impl Shared {
         }
         tree.blink(id);
         drop(tree);
+        self.changed();
         if descend {
             self.push(id, path, Pass::Live);
         }
