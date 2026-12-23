@@ -15,12 +15,15 @@ use rustsniffer::tree::{BLINK, NodeId, SizeMode, Tree};
 use rustsniffer::treemap;
 
 /// Blocks that stand for space instead of files.
-const FREE: NodeId = NodeId::MAX - 1;
-const UNKNOWN: NodeId = NodeId::MAX - 2;
+pub const FREE: NodeId = NodeId::MAX - 1;
+pub const UNKNOWN: NodeId = NodeId::MAX - 2;
 /// Room of elements that are too small to draw.
-const HIDDEN: NodeId = NodeId::MAX - 3;
+pub const HIDDEN: NodeId = NodeId::MAX - 3;
 
 const PADDING: f32 = 3.0;
+/// Files without a type, where types tell files apart.
+pub const OTHER: Color32 = Color32::from_rgb(0x7c, 0x7a, 0x82);
+
 /// Smallest folder box whose contents are shown.
 const MIN_OPEN: f32 = 34.0;
 const TRAIL: Duration = Duration::from_millis(700);
@@ -54,10 +57,12 @@ pub struct Input<'a> {
     pub filter_revision: u64,
     /// Shortest time between two layouts that only follow a scan.
     pub interval: Duration,
+    /// Files are still being added, so the tree should be left alone.
+    pub scanning: bool,
 }
 
 impl Input<'_> {
-    fn size(&self, tree: &Tree, id: NodeId) -> u64 {
+    pub fn size(&self, tree: &Tree, id: NodeId) -> u64 {
         match self.filtered {
             Some(filtered) => filtered.get(id).size(self.mode),
             None => tree.node(id).size(self.mode),
@@ -179,7 +184,7 @@ impl Map {
 
         self.paint(&ui.painter_at(bounds), input, hovered);
         if let Some(id) = hovered_id {
-            self.tooltip(response, input, id, tree);
+            tooltip(response, input, id, self.hovered_since, tree);
         }
         action
     }
@@ -236,37 +241,10 @@ impl Map {
             rect.min + vec2(PADDING, config.font_size + 6.0),
             rect.max - vec2(PADDING, PADDING),
         );
-        let mut total = input.size(tree, id);
-        let mut spaces = Vec::new();
-        if depth == 0 {
-            spaces.extend(input.unknown.map(|size| (size, UNKNOWN)));
-            spaces.extend(input.free.map(|size| (size, FREE)));
-            total += spaces.iter().map(|s| s.0).sum::<u64>();
-        }
-        let min_area = (config.min_element * config.min_element) as f64;
-        let min_size = total as f64 * min_area / inner.area().max(1.0) as f64;
-
-        // Drop invisible items before sorting: folders can hold 100k files.
-        let is_visible = |&(size, _): &(u64, NodeId)| size > 0 && size as f64 >= min_size;
-        let mut children: Vec<(u64, NodeId)> = tree
-            .children(id)
-            .map(|child| (input.size(tree, child), child))
-            .filter(is_visible)
-            .collect();
-        spaces.retain(is_visible);
-        if children.is_empty() && spaces.is_empty() {
+        let min_area = config.min_element * config.min_element;
+        let (children, total) = contents(tree, input, id, min_area / inner.area(), config.sort);
+        if children.is_empty() {
             return;
-        }
-        if config.sort {
-            children.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        }
-        if !spaces.is_empty() {
-            // The last one ends up in the bottom right corner, whatever its
-            // size, as long as everything before it is accounted for.
-            let shown: u64 = children.iter().chain(&spaces).map(|c| c.0).sum();
-            let hidden = total.saturating_sub(shown);
-            children.extend((hidden > 0).then_some((hidden, HIDDEN)));
-            children.extend(spaces);
         }
         self.blocks[index].open = true;
 
@@ -431,77 +409,119 @@ impl Map {
             painter.rect_stroke(rect, 1.0, stroke, StrokeKind::Inside);
         }
     }
+}
 
-    fn tooltip<T: std::ops::Deref<Target = Tree>>(
-        &self,
-        response: Response,
-        input: &Input,
-        id: NodeId,
-        tree: impl Fn() -> T,
-    ) {
-        let config = input.config;
-        let still = self.hovered_since.map_or(Duration::ZERO, |at| at.elapsed());
-        if !config.keep_tooltip && still < TOOLTIP_DELAY {
-            response.ctx.request_repaint_after(TOOLTIP_DELAY - still);
-            return;
-        }
-        if id >= UNKNOWN {
-            response.on_hover_ui_at_pointer(|ui| {
-                ui.set_max_width(TOOLTIP_WIDTH);
-                ui.strong(if id == FREE { "Free space" } else { "Not scanned or not accessible" });
-                let size = if id == FREE { input.free } else { input.unknown };
-                ui.label(format::bytes(size.unwrap_or(0)));
-                if id == UNKNOWN {
-                    ui.weak("Run as administrator to read protected folders.");
-                }
-            });
-            return;
-        }
+/// Describes the element under the mouse.
+pub fn tooltip<T: std::ops::Deref<Target = Tree>>(
+    response: Response,
+    input: &Input,
+    id: NodeId,
+    since: Option<Instant>,
+    tree: impl Fn() -> T,
+) {
+    let config = input.config;
+    let still = since.map_or(Duration::ZERO, |at| at.elapsed());
+    if !config.keep_tooltip && still < TOOLTIP_DELAY {
+        response.ctx.request_repaint_after(TOOLTIP_DELAY - still);
+        return;
+    }
+    if id >= UNKNOWN {
         response.on_hover_ui_at_pointer(|ui| {
             ui.set_max_width(TOOLTIP_WIDTH);
-            let tree = tree();
-            let node = tree.node(id);
-            let whole = input.size(&tree, input.root).max(1);
-            ui.strong(tree.name(id));
-            ui.label(format!(
-                "{} on disk, {} logical",
-                format::bytes(node.size(SizeMode::OnDisk)),
-                format::bytes(node.size(SizeMode::Logical)),
-            ));
-            let shown = input.size(&tree, id);
-            if input.filtered.is_some() && node.is_dir() {
-                ui.label(format!("{} pass the filter", format::bytes(shown)));
+            ui.strong(if id == FREE { "Free space" } else { "Not scanned or not accessible" });
+            let size = if id == FREE { input.free } else { input.unknown };
+            ui.label(format::bytes(size.unwrap_or(0)));
+            if id == UNKNOWN {
+                ui.weak("The status bar can read closed folders as administrator.");
             }
-            ui.label(format!("{:.1}% of this view", shown as f64 / whole as f64 * 100.0));
-            if node.is_dir() {
-                ui.label(format!(
-                    "{} files, {} direct children",
-                    format::count(node.files as u64),
-                    format::count(tree.children(id).count() as u64),
-                ));
-            } else {
-                let now = format::now();
-                for (label, time) in [
-                    ("Created", node.created),
-                    ("Modified", node.modified),
-                    ("Accessed", node.accessed),
-                ] {
-                    let date = format::time(time, "%Y-%m-%d %H:%M");
-                    if date.is_empty() {
-                        continue;
-                    }
-                    let age = format::age(now.saturating_sub(time) as u64);
-                    match (config.tooltip_dates, config.tooltip_ages) {
-                        (true, true) => ui.label(format!("{label} {date} ({age} ago)")),
-                        (true, false) => ui.label(format!("{label} {date}")),
-                        (false, true) => ui.label(format!("{label} {age} ago")),
-                        (false, false) => break,
-                    };
-                }
-            }
-            ui.weak(tree.path(id));
         });
+        return;
     }
+    response.on_hover_ui_at_pointer(|ui| {
+        ui.set_max_width(TOOLTIP_WIDTH);
+        let tree = tree();
+        let node = tree.node(id);
+        let whole = input.size(&tree, input.root).max(1);
+        ui.strong(tree.name(id));
+        ui.label(format!(
+            "{} on disk, {} logical",
+            format::bytes(node.size(SizeMode::OnDisk)),
+            format::bytes(node.size(SizeMode::Logical)),
+        ));
+        let shown = input.size(&tree, id);
+        if input.filtered.is_some() && node.is_dir() {
+            ui.label(format!("{} pass the filter", format::bytes(shown)));
+        }
+        ui.label(format!("{:.1}% of this view", shown as f64 / whole as f64 * 100.0));
+        if node.is_dir() {
+            ui.label(format!(
+                "{} files, {} direct children",
+                format::count(node.files as u64),
+                format::count(tree.children(id).count() as u64),
+            ));
+        } else {
+            let now = format::now();
+            for (label, time) in [
+                ("Created", node.created),
+                ("Modified", node.modified),
+                ("Accessed", node.accessed),
+            ] {
+                let date = format::time(time, "%Y-%m-%d %H:%M");
+                if date.is_empty() {
+                    continue;
+                }
+                let age = format::age(now.saturating_sub(time) as u64);
+                match (config.tooltip_dates, config.tooltip_ages) {
+                    (true, true) => ui.label(format!("{label} {date} ({age} ago)")),
+                    (true, false) => ui.label(format!("{label} {date}")),
+                    (false, true) => ui.label(format!("{label} {age} ago")),
+                    (false, false) => break,
+                };
+            }
+        }
+        ui.weak(tree.path(id));
+    });
+}
+
+/// Children of a folder to show, with the size that fills its box. Those with
+/// a smaller share than `min_share` are left out. Free and unknown space
+/// belong to the folder that fills the view.
+pub fn contents(
+    tree: &Tree,
+    input: &Input,
+    id: NodeId,
+    min_share: f32,
+    sort: bool,
+) -> (Vec<(u64, NodeId)>, u64) {
+    let mut total = input.size(tree, id);
+    let mut spaces = Vec::new();
+    if id == input.root {
+        spaces.extend(input.unknown.map(|size| (size, UNKNOWN)));
+        spaces.extend(input.free.map(|size| (size, FREE)));
+        total += spaces.iter().map(|s| s.0).sum::<u64>();
+    }
+    let min_size = total as f64 * min_share as f64;
+
+    // Drop invisible items before sorting: folders can hold 100k files.
+    let is_visible = |&(size, _): &(u64, NodeId)| size > 0 && size as f64 >= min_size;
+    let mut children: Vec<(u64, NodeId)> = tree
+        .children(id)
+        .map(|child| (input.size(tree, child), child))
+        .filter(is_visible)
+        .collect();
+    spaces.retain(is_visible);
+    if sort {
+        children.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    }
+    if !spaces.is_empty() {
+        // The last one ends up in the bottom right corner, whatever its size,
+        // as long as everything before it is accounted for.
+        let shown: u64 = children.iter().chain(&spaces).map(|c| c.0).sum();
+        let hidden = total.saturating_sub(shown);
+        children.extend((hidden > 0).then_some((hidden, HIDDEN)));
+        children.extend(spaces);
+    }
+    (children, total)
 }
 
 fn make_block(
@@ -581,12 +601,12 @@ fn paint_label(painter: &Painter, block: &Block, rect: Rect, font_size: f32) {
     }
 }
 
-fn fading(color: Color32, strength: f32, since: Instant, duration: Duration) -> Color32 {
+pub fn fading(color: Color32, strength: f32, since: Instant, duration: Duration) -> Color32 {
     let left = 1.0 - since.elapsed().as_secs_f32() / duration.as_secs_f32();
     color.gamma_multiply(strength * left.clamp(0.0, 1.0))
 }
 
-fn color32(Color([r, g, b]): Color) -> Color32 {
+pub fn color32(Color([r, g, b]): Color) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
@@ -678,6 +698,7 @@ mod tests {
                 filtered: self.filtered.as_ref(),
                 filter_revision: self.filtered.is_some() as u64,
                 interval: Duration::ZERO,
+                scanning: false,
             };
             let (map, tree, action) = (&mut self.map, &self.tree, &mut self.action);
             let mut output = self.ctx.run_ui(input, |ui| {

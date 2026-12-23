@@ -1,7 +1,7 @@
 //! Settings window. Changes apply right away.
 
 use eframe::egui::{self, Slider, TextEdit, Ui};
-use rustsniffer::config::{Color, Config, FileClass, Style};
+use rustsniffer::config::{Color, Config, FileClass, Panes, Style, ViewKind};
 use rustsniffer::tree::SizeMode;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,6 +65,17 @@ fn geometry(ui: &mut Ui, config: &mut Config) {
     ui.checkbox(&mut config.sort, "Sort elements by size");
     ui.separator();
     ui.label("For new views");
+    ui.horizontal(|ui| {
+        ui.label("View");
+        ui.selectable_value(&mut config.view, ViewKind::Boxes, "Boxes");
+        ui.selectable_value(&mut config.view, ViewKind::Tree, "Tree and map");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Tree layout");
+        ui.selectable_value(&mut config.panes, Panes::Classic, "Classic");
+        ui.selectable_value(&mut config.panes, Panes::Beside, "Tree beside map");
+        ui.selectable_value(&mut config.panes, Panes::Sidebar, "Sidebar");
+    });
     ui.add(Slider::new(&mut config.detail, 1..=20).text("Detail level"));
     ui.checkbox(&mut config.show_free, "Show free space");
     ui.checkbox(&mut config.show_unknown, "Show space not scanned or not accessible");
@@ -108,6 +119,7 @@ fn look(ui: &mut Ui, config: &mut Config) {
     ui.separator();
     ui.add(Slider::new(&mut config.level_contrast, 0.0..=1.0).text("Level contrast"));
     ui.add(Slider::new(&mut config.border_contrast, 0.0..=1.0).text("Border contrast"));
+    ui.checkbox(&mut config.cushions, "Shaded texture on the map of the tree view");
     ui.checkbox(&mut config.highlight_hover, "Highlight the element under the mouse");
     ui.add(Slider::new(&mut config.halo_levels, 0..=10).text("Parents highlighted with it"));
     ui.checkbox(&mut config.mouse_trail, "Leave a trail behind the mouse");

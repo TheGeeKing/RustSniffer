@@ -1,6 +1,6 @@
 # RustSniffer
 
-A fast disk space visualizer for Windows, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer.
+A fast disk space visualizer for Windows, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer, or a sortable tree next to a map of all files, in the spirit of WinDirStat.
 
 ```powershell
 cargo run --release                  # choose drives, folders or a snapshot
@@ -10,6 +10,9 @@ cargo run --release -- C:\Windows    # scan a folder right away
 ## Features
 
 - Shows results while scanning, and follows changes on disk afterwards. Changed elements blink.
+- Two ways to look at a scan, switched per view without scanning again:
+  - **Boxes:** nested folders
+  - **Tree:** sortable folders, file types and a map of all files, in three layouts (tree beside the map, tree above it, or a sidebar). Selecting in one place selects in the other, and clicking a file type makes its files stand out.
 - Filters by name, folder, size, age, attributes, file type and color tag
 - Free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views, as tabs, side by side or in windows of their own. Views on the same drive share one scan.
@@ -31,6 +34,9 @@ cargo run --release -- C:\Windows    # scan a folder right away
 | Ctrl + and - | More or less detail |
 | 1 to 4 | Tag the element under the mouse red, yellow, green or blue. The same key again removes it. |
 | 0 | Clear the tags in the zoomed folder |
+| Ctrl+L | Switch between boxes and tree |
+| Arrow keys, after a click in the tree | Move, open and close folders |
+| Click a column title | Sort by it. Again: the other way around |
 | Ctrl+T, Ctrl+F, Ctrl+U | File type colors, free space, unknown space |
 | F5 | Scan again, or stop |
 | Ctrl+N, Ctrl+Tab, Ctrl+W | New, next and close view |
@@ -66,7 +72,7 @@ rustsniffer load C:\scan.rsnif
 
 ## Settings
 
-The toolbar can show icons with labels (default) or icons only, under **File > Settings > Look**.
+The toolbar can show icons with labels (default) or icons only, under **File > Settings > Look**. The same page has a shaded texture for the map of the tree view, which is off by default. The view and layout that new views start with are under **Geometry**.
 
 Stored in `%APPDATA%\RustSniffer\rustsniffer.toml`. For a portable copy, put a `rustsniffer.toml` next to the program and it is used instead.
 

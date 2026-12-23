@@ -301,13 +301,14 @@ impl App {
     /// Handles keys pressed in the window of a view.
     fn handle_keys(&mut self, ctx: &Context, id: u64) {
         const CTRL: Modifiers = Modifiers::COMMAND;
-        const KEYS: [Shortcut; 9] = [
+        const KEYS: [Shortcut; 10] = [
             (CTRL, Key::ArrowUp, View::go_up),
             (CTRL, Key::Home, View::go_home),
             (CTRL, Key::Plus, |view| view.change_detail(1)),
             (CTRL, Key::Equals, |view| view.change_detail(1)),
             (CTRL, Key::Minus, |view| view.change_detail(-1)),
             (CTRL, Key::T, View::toggle_style),
+            (CTRL, Key::L, View::toggle_kind),
             (CTRL, Key::F, |view| view.show_free = !view.show_free),
             (CTRL, Key::U, |view| view.show_unknown = !view.show_unknown),
             (Modifiers::NONE, Key::F5, View::toggle_scan),
@@ -877,6 +878,7 @@ fn keys_help(ui: &mut Ui) {
             ("Ctrl+1 to 4, or 1 to 4", "Tag the element under the mouse"),
             ("Ctrl+0, or 0", "Clear tags in the zoomed folder"),
             ("Ctrl+T", "Color by file type"),
+            ("Ctrl+L", "Switch between boxes and tree"),
             ("Ctrl+F", "Free space"),
             ("Ctrl+U", "Unknown space"),
             ("F5", "Scan again, or stop"),
@@ -962,6 +964,8 @@ mod tests {
         time: f64,
         /// Text drawn in the last frame.
         text: Vec<String>,
+        /// Top left corner of each text.
+        places: Vec<Pos2>,
     }
 
     impl Harness {
@@ -969,7 +973,7 @@ mod tests {
             let ctx = Context::default();
             let commands = cli::parse(args.iter().map(|arg| arg.to_string()));
             let app = App::with_config(&ctx, Config::default(), commands);
-            Self { ctx, app, time: 0.0, text: Vec::new() }
+            Self { ctx, app, time: 0.0, text: Vec::new(), places: Vec::new() }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -987,8 +991,9 @@ mod tests {
             });
             output.textures_delta.clear();
             self.text.clear();
+            self.places.clear();
             for clipped in &output.shapes {
-                collect_text(&clipped.shape, &mut self.text);
+                collect_text(&clipped.shape, &mut self.text, &mut self.places);
             }
             // What egui draws over widgets that share an id.
             let clash = self.text.iter().find(|text| text.contains("use of"));
@@ -1001,6 +1006,19 @@ mod tests {
                 let repeat = false;
                 self.frame(vec![Event::Key { key, physical_key, pressed, repeat, modifiers }]);
             }
+        }
+
+        /// Clicks on the first text that is exactly this.
+        fn click(&mut self, text: &str) {
+            let index = self.text.iter().position(|t| t == text).expect("text is shown");
+            let pos = self.places[index] + vec2(3.0, 5.0);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+                self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+            }
+            // Not a double-click with the next one.
+            self.time += 1.0;
         }
 
         fn wait(&mut self, done: impl Fn(&App) -> bool) {
@@ -1018,10 +1036,15 @@ mod tests {
         }
     }
 
-    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<String>, places: &mut Vec<Pos2>) {
         match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_text(shape, out)),
+            egui::Shape::Text(text) => {
+                out.push(text.galley.text().to_owned());
+                places.push(text.pos);
+            }
+            egui::Shape::Vec(shapes) => {
+                shapes.iter().for_each(|shape| collect_text(shape, out, places));
+            }
             _ => {}
         }
     }
@@ -1204,5 +1227,80 @@ mod tests {
         for title in ["Settings", "Export", "Log", "Filters", "Command line", "New view"] {
             assert!(h.shows(title), "{title}");
         }
+    }
+
+    #[test]
+    fn tree_view_works_in_every_layout() {
+        use rustsniffer::config::{Panes, ViewKind};
+
+        let dir = TempDir::new("tree");
+        let mut h = Harness::new(&["scan", &dir.path("")]);
+        h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
+        h.key(Key::L, Modifiers::COMMAND);
+        assert!(h.app.views[0].kind == ViewKind::Tree);
+        for panes in [Panes::Classic, Panes::Beside, Panes::Sidebar] {
+            h.app.views[0].panes = panes;
+            (0..4).for_each(|_| h.frame(vec![]));
+            assert!(h.shows("music") && h.shows("photo.jpg") && h.shows("Share"), "{:?}", h.text);
+            assert_eq!(h.shows("Audio/Music"), panes != Panes::Sidebar);
+            // Closed until something in it is selected.
+            assert!(!h.shows("song.mp3"));
+        }
+        let config = Config::default();
+        let total = h.app.views[0].types().total(&config, "Audio/Music").unwrap();
+        assert_eq!((total.files, total.bytes >= 90_000), (1, true));
+
+        let song = h.app.views[0].scan.tree().find(r"music\song.mp3");
+        *h.app.views[0].selected() = song;
+        (0..3).for_each(|_| h.frame(vec![]));
+        assert!(h.shows("song.mp3"));
+
+        // The filter applies to the tree and the totals.
+        h.app.views[0].set_filter("*.jpg", &config);
+        h.app.views[0].panes = Panes::Classic;
+        h.frame(vec![]);
+        // Rows follow the tree and filters a moment later.
+        std::thread::sleep(Duration::from_millis(60));
+        (0..5).for_each(|_| h.frame(vec![]));
+        assert!(h.shows("photo.jpg") && !h.shows("song.mp3"), "{:?}", h.text);
+        assert_eq!(h.app.views[0].types().total(&config, "Audio/Music"), None);
+    }
+
+    #[test]
+    fn tree_rows_follow_mouse_and_keyboard() {
+        let dir = TempDir::new("rows");
+        let mut h = Harness::new(&["scan", &dir.path("")]);
+        h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
+        h.key(Key::L, Modifiers::COMMAND);
+        (0..4).for_each(|_| h.frame(vec![]));
+        let name = |h: &mut Harness| {
+            let id = h.app.views[0].selected().unwrap();
+            h.app.views[0].scan.tree().name(id).to_owned()
+        };
+        h.click("music");
+        assert_eq!(name(&mut h), "music");
+        h.key(Key::ArrowRight, Modifiers::NONE);
+        h.frame(vec![]);
+        assert!(h.shows("song.mp3"));
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(name(&mut h), "song.mp3");
+        h.key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(name(&mut h), "music");
+        h.key(Key::ArrowLeft, Modifiers::NONE);
+        h.frame(vec![]);
+        assert!(!h.shows("song.mp3"));
+
+        // Biggest first, until sorted by name. Folders and files mix.
+        let order = |h: &Harness| {
+            let at = |name: &str| h.text.iter().position(|text| text == name);
+            at("music") < at("photo.jpg")
+        };
+        assert!(order(&h));
+        h.click("Name");
+        h.frame(vec![]);
+        assert!(order(&h));
+        h.click("Name");
+        h.frame(vec![]);
+        assert!(!order(&h));
     }
 }

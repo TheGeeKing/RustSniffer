@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, Key, Layout, Pos2, ProgressBar, RichText, TextEdit, Ui};
-use rustsniffer::config::{Config, Style};
+use rustsniffer::config::{Config, Panes, Style, ViewKind};
 use rustsniffer::elevated;
 use rustsniffer::filter::{Filter, Filtered, TAG_NAMES};
 use rustsniffer::format::{bytes, count};
@@ -14,6 +14,7 @@ use rustsniffer::tree::{NodeId, ROOT, SizeMode};
 
 use crate::cli::Output;
 use crate::map::{Action, Input, Map};
+use crate::panes::{Place, TreeView};
 use crate::tabs::Activity;
 use crate::toolbar::{self, BLUE, GREEN, ORANGE, PURPLE, RED, Tool, YELLOW, icons};
 
@@ -48,7 +49,10 @@ pub struct View {
     /// Replaces `filtered` once it has seen the whole tree.
     next: Option<Filtered>,
     filter_revision: u64,
+    pub kind: ViewKind,
+    pub panes: Panes,
     map: Map,
+    tree_view: TreeView,
     /// Reports requested on the command line and not written yet.
     pub outputs: Vec<Output>,
     /// The user changed something that calls automatic exports off.
@@ -94,7 +98,10 @@ impl View {
             filtered: None,
             next: None,
             filter_revision: 0,
+            kind: config.view,
+            panes: config.panes,
             map: Map::default(),
+            tree_view: TreeView::default(),
             outputs: Vec::new(),
             touched: false,
             last_pointer: Instant::now(),
@@ -219,6 +226,13 @@ impl View {
         };
     }
 
+    pub fn toggle_kind(&mut self) {
+        self.kind = match self.kind {
+            ViewKind::Boxes => ViewKind::Tree,
+            ViewKind::Tree => ViewKind::Boxes,
+        };
+    }
+
     /// Tags the element under the mouse, or removes that same tag.
     pub fn toggle_tag(&mut self, tag: u8) {
         if let Some(id) = self.map.hovered {
@@ -226,6 +240,16 @@ impl View {
             let tag = if tree.node(id).tag == tag { 0 } else { tag };
             tree.set_tag(id, tag);
         }
+    }
+
+    #[cfg(test)]
+    pub fn selected(&mut self) -> &mut Option<NodeId> {
+        &mut self.map.selected
+    }
+
+    #[cfg(test)]
+    pub fn types(&mut self) -> &mut crate::types::Types {
+        &mut self.tree_view.types
     }
 
     #[cfg(test)]
@@ -372,6 +396,7 @@ impl View {
             filtered: self.filtered.as_ref(),
             filter_revision: self.filter_revision,
             interval,
+            scanning,
         };
 
         // How much of everything scanned is in view.
@@ -386,16 +411,26 @@ impl View {
         map_area.min.x += 6.0;
         let scan = &self.scan;
         let map = &mut self.map;
+        let tree_view = &mut self.tree_view;
+        let (kind, view, panes, base) = (self.kind, self.id, self.panes, self.base);
+        let mut show_contents = |ui: &mut Ui| match kind {
+            ViewKind::Boxes => map.show(ui, &input, || scan.tree()),
+            ViewKind::Tree => {
+                let (selected, hovered) = (&mut map.selected, &mut map.hovered);
+                let place = Place { view, panes, base, selected, hovered };
+                tree_view.show(ui, &input, place, || scan.tree())
+            }
+        };
         ui.scope_builder(egui::UiBuilder::new().max_rect(map_area), |ui| {
             if !scan.is_snapshot {
-                return map.show(ui, &input, || scan.tree());
+                return show_contents(ui);
             }
             // Framed, to tell it from a live scan.
             let frame = egui::Frame::new().fill(Color32::from_rgb(90, 74, 120)).inner_margin(5);
             frame
                 .show(ui, |ui| {
                     ui.colored_label(Color32::WHITE, format!("Snapshot {}", scan.path.display()));
-                    map.show(ui, &input, || scan.tree())
+                    show_contents(ui)
                 })
                 .inner
         })
@@ -450,20 +485,47 @@ impl View {
                 self.toggle_folder_scan();
             }
             toolbar::separator(ui, labels);
-            let hint = "Less detail (Ctrl -)";
-            if tool(ui, self.detail > 1, icons::SQUARE, BLUE, "Less", hint) {
-                self.change_detail(-1);
-            }
-            toolbar::number(ui, self.detail, "Levels shown", labels);
-            let hint = "More detail (Ctrl +)";
-            if tool(ui, self.detail < MAX_DETAIL, icons::GRID_NINE, BLUE, "More", hint) {
-                self.change_detail(1);
+            for (kind, icon, label, hint) in [
+                (ViewKind::Boxes, icons::SQUARES_FOUR, "Boxes", "Nested boxes (Ctrl+L)"),
+                (ViewKind::Tree, icons::TREE_VIEW, "Tree", "Folder tree and map (Ctrl+L)"),
+            ] {
+                if toggle(ui, true, self.kind == kind, icon, YELLOW, label, hint) {
+                    self.kind = kind;
+                }
             }
             toolbar::separator(ui, labels);
-            let classes = self.style == Style::Classes;
-            let hint = "Color by file type (Ctrl+T)";
-            if toggle(ui, true, classes, icons::PALETTE, ORANGE, "Types", hint) {
-                self.toggle_style();
+            if self.kind == ViewKind::Boxes {
+                let hint = "Less detail (Ctrl -)";
+                if tool(ui, self.detail > 1, icons::SQUARE, BLUE, "Less", hint) {
+                    self.change_detail(-1);
+                }
+                toolbar::number(ui, self.detail, "Levels shown", labels);
+                let hint = "More detail (Ctrl +)";
+                if tool(ui, self.detail < MAX_DETAIL, icons::GRID_NINE, BLUE, "More", hint) {
+                    self.change_detail(1);
+                }
+                toolbar::separator(ui, labels);
+                let classes = self.style == Style::Classes;
+                let hint = "Color by file type (Ctrl+T)";
+                if toggle(ui, true, classes, icons::PALETTE, ORANGE, "Types", hint) {
+                    self.toggle_style();
+                }
+            } else {
+                for (panes, icon, label, hint) in [
+                    (Panes::Classic, icons::ROWS, "Classic", "Tree and file types above the map"),
+                    (Panes::Beside, icons::COLUMNS, "Beside", "Tree beside the map"),
+                    (
+                        Panes::Sidebar,
+                        icons::SIDEBAR_SIMPLE,
+                        "Sidebar",
+                        "Tree or file types beside a bigger map",
+                    ),
+                ] {
+                    if toggle(ui, true, self.panes == panes, icon, ORANGE, label, hint) {
+                        self.panes = panes;
+                    }
+                }
+                toolbar::separator(ui, labels);
             }
             let drive = self.scan.space().is_some();
             let hint = "Show free space (Ctrl+F)";

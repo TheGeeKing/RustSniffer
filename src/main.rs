@@ -2,7 +2,10 @@
 
 mod app;
 mod cli;
+mod cushion;
+mod folders;
 mod map;
+mod panes;
 mod report;
 mod settings;
 mod shell;
@@ -10,6 +13,7 @@ mod start;
 mod tabs;
 mod task;
 mod toolbar;
+mod types;
 mod view;
 
 use eframe::egui;

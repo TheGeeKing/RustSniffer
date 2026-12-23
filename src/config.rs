@@ -39,6 +39,26 @@ pub enum Style {
     Classes,
 }
 
+/// How a view shows its contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ViewKind {
+    /// Nested boxes, like SpaceSniffer.
+    Boxes,
+    /// Folder tree and shaded map, like WinDirStat.
+    Tree,
+}
+
+/// Arrangement of the tree view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Panes {
+    /// Tree and file types on top, map below.
+    Classic,
+    /// Tree beside the map, file types in a strip.
+    Beside,
+    /// Tree or file types in a sidebar.
+    Sidebar,
+}
+
 /// Named group of file extensions with its own color.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileClass {
@@ -71,6 +91,8 @@ pub struct Config {
     pub show_unknown: bool,
     pub sort: bool,
     pub size_mode: SizeMode,
+    pub view: ViewKind,
+    pub panes: Panes,
     // Animation
     pub zoom_ms: u32,
     /// Keep rearranging the contents while zooming, instead of jumping there.
@@ -90,6 +112,8 @@ pub struct Config {
     // Look
     /// Names under the icons of the toolbar.
     pub toolbar_labels: bool,
+    /// Shade the map of the tree view.
+    pub cushions: bool,
     pub level_contrast: f32,
     pub border_contrast: f32,
     /// Number of parents highlighted along with the element under the mouse.
@@ -120,6 +144,8 @@ impl Default for Config {
             show_unknown: false,
             sort: true,
             size_mode: SizeMode::OnDisk,
+            view: ViewKind::Boxes,
+            panes: Panes::Beside,
             zoom_ms: 250,
             animate_zoom: true,
             scan_fps: 30,
@@ -133,6 +159,7 @@ impl Default for Config {
             popup_log: false,
             log_warnings: true,
             toolbar_labels: true,
+            cushions: false,
             level_contrast: 0.3,
             border_contrast: 0.5,
             halo_levels: 1,
@@ -226,6 +253,25 @@ pub fn path() -> PathBuf {
 pub fn extension(name: &str) -> Option<String> {
     let name = name.split(':').next().unwrap_or(name);
     name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| !e.is_empty())
+}
+
+/// Finds the class of a file. `buffer` is reused between calls, since this
+/// runs for every file of a drive.
+pub fn class_of(
+    name: &str,
+    classes: &HashMap<String, usize>,
+    buffer: &mut String,
+) -> Option<usize> {
+    let name = name.split(':').next().unwrap_or(name);
+    let (_, extension) = name.rsplit_once('.')?;
+    buffer.clear();
+    if extension.is_ascii() {
+        buffer.push_str(extension);
+        buffer.make_ascii_lowercase();
+    } else {
+        buffer.extend(extension.chars().flat_map(char::to_lowercase));
+    }
+    classes.get(buffer.as_str()).copied()
 }
 
 impl fmt::Display for Style {
