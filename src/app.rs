@@ -15,7 +15,7 @@ use rustsniffer::snapshot;
 use rustsniffer::tree::{NodeId, same_name};
 
 use crate::cli::{self, Commands, Request, Source};
-use crate::map::Action;
+use crate::map::{self, Action};
 use crate::report::{self, Job, ReportWindow};
 use crate::settings::SettingsWindow;
 use crate::shell::{self, Choice};
@@ -227,7 +227,9 @@ impl App {
                     };
                     let (scan, base) = known.unwrap_or_else(|| {
                         let ctx = ctx.clone();
-                        scan.on_change(move || ctx.request_repaint_of(ViewportId::ROOT));
+                        scan.on_change(move || {
+                            ctx.request_repaint_after_for(map::LIVE_INTERVAL, ViewportId::ROOT);
+                        });
                         (Arc::new(scan), rustsniffer::tree::ROOT)
                     });
                     self.add_view(scan, base, opening.request);

@@ -26,6 +26,9 @@ pub const OTHER: Color32 = Color32::from_rgb(0x7c, 0x7a, 0x82);
 
 /// Smallest folder box whose contents are shown.
 const MIN_OPEN: f32 = 34.0;
+/// Time between frames for changes on the disk and blinks. A drive in use changes
+/// all the time, and smoother blinks would keep a processor core busy.
+pub const LIVE_INTERVAL: Duration = Duration::from_millis(50);
 const TRAIL: Duration = Duration::from_millis(700);
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 /// Longer lines wrap. Without a fixed limit, a tooltip could never get wider
@@ -152,8 +155,10 @@ impl Map {
             self.update_blinks(&tree);
         }
 
-        if self.animate(ui.input(|i| i.stable_dt), input.config) || !self.blinks.is_empty() {
+        if self.animate(ui.input(|i| i.stable_dt), input.config) {
             ui.ctx().request_repaint();
+        } else if input.config.blink && !self.blinks.is_empty() {
+            ui.ctx().request_repaint_after(LIVE_INTERVAL);
         }
 
         let hovered = response.hover_pos().and_then(|pos| self.block_at(pos));

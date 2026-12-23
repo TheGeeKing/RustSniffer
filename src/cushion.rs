@@ -181,7 +181,7 @@ impl Cushion {
                     if let Some(tile) = tile.filter(|tile| !tile.open || tile.id == id) {
                         let color = map::fading(Color32::WHITE, 0.8, at, BLINK);
                         painter.rect_filled(place(tile), 0.0, color);
-                        ui.ctx().request_repaint();
+                        ui.ctx().request_repaint_after(map::LIVE_INTERVAL);
                     }
                 }
             }
