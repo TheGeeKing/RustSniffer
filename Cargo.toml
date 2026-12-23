@@ -31,5 +31,4 @@ windows-sys = { version = "0.101.0", features = [
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
 strip = true

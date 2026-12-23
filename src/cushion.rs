@@ -119,6 +119,10 @@ struct Shown {
 }
 
 impl Cushion {
+    pub fn forget_image(&mut self) {
+        self.shown = None;
+    }
+
     /// Shows the map in all the space left. `highlight` is a file class.
     pub fn show<T: std::ops::Deref<Target = Tree>>(
         &mut self,

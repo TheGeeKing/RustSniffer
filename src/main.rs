@@ -4,6 +4,7 @@ mod app;
 mod cli;
 mod cushion;
 mod folders;
+mod graphics;
 mod map;
 mod panes;
 mod report;
@@ -30,18 +31,11 @@ fn main() -> eframe::Result {
     }
     let commands = cli::parse(arguments);
     rustsniffer::win::enable_backup_privilege();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon())
-            .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([480.0, 320.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "RustSniffer",
-        options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, commands)))),
-    )
+    let window = egui::ViewportBuilder::default()
+        .with_icon(icon())
+        .with_inner_size([1280.0, 840.0])
+        .with_min_inner_size([480.0, 320.0]);
+    graphics::run(window, |ctx| app::App::new(ctx, commands))
 }
 
 /// Window icon: a folder with a few blocks inside.

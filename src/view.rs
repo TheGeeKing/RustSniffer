@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align, Color32, Key, Layout, Pos2, ProgressBar, RichText, TextEdit, Ui};
+use eframe::egui::{
+    self, Align, Color32, Key, Layout, Pos2, ProgressBar, RichText, TextEdit, Ui, Vec2,
+};
 use rustsniffer::config::{Config, Panes, Style, ViewKind};
 use rustsniffer::elevated;
 use rustsniffer::filter::{Filter, Filtered, TAG_NAMES};
@@ -67,6 +69,8 @@ pub struct View {
 pub struct OwnWindow {
     /// Position on the screen, or `None` to let Windows choose.
     pub position: Option<Pos2>,
+    /// Size of the contents, or `None` for the usual one.
+    pub size: Option<Vec2>,
 }
 
 /// Settings shared by all views.
@@ -224,6 +228,11 @@ impl View {
             Style::Flat => Style::Classes,
             Style::Classes => Style::Flat,
         };
+    }
+
+    /// Drops what was on the graphics card. It is made again when needed.
+    pub fn forget_image(&mut self) {
+        self.tree_view.forget_image();
     }
 
     pub fn toggle_kind(&mut self) {

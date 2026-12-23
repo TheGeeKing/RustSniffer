@@ -32,6 +32,10 @@ pub struct Place<'a> {
 }
 
 impl TreeView {
+    pub fn forget_image(&mut self) {
+        self.cushion.forget_image();
+    }
+
     pub fn show<T: std::ops::Deref<Target = Tree>>(
         &mut self,
         ui: &mut Ui,

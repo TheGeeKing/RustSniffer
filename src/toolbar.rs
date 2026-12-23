@@ -17,12 +17,14 @@ pub const RED: Color32 = Color32::from_rgb(0xf0, 0x7a, 0x6c);
 pub const ORANGE: Color32 = Color32::from_rgb(0xf0, 0x9a, 0x5c);
 pub const PURPLE: Color32 = Color32::from_rgb(0xc3, 0xa6, 0xf0);
 
-/// Makes the icons available, in a family of their own.
-pub fn install_icons(ctx: &Context) {
+/// Makes the icons available, in a family of their own. Another `version` makes
+/// egui draw all letters again, for a graphics card that has none of them.
+pub fn install_icons(ctx: &Context, version: u32) {
     let mut fonts = FontDefinitions::default();
     let data = egui::FontData::from_static(egui_phosphor::Variant::Fill.font_bytes());
     fonts.font_data.insert(FONT.into(), data.into());
     fonts.families.insert(FontFamily::Name(FONT.into()), vec![FONT.into()]);
+    fonts.families.insert(FontFamily::Name(format!("{FONT} {version}").into()), vec![FONT.into()]);
     ctx.set_fonts(fonts);
 }
 

@@ -74,6 +74,8 @@ pub struct App {
     job: Option<Job>,
     space_checked: Instant,
     icon: Arc<egui::IconData>,
+    /// Times the graphics card was lost.
+    recoveries: u32,
 }
 
 impl App {
@@ -88,7 +90,7 @@ impl App {
 
     fn with_config(ctx: &Context, config: Config, commands: Result<Commands, String>) -> Self {
         ctx.set_theme(egui::Theme::Dark);
-        toolbar::install_icons(ctx);
+        toolbar::install_icons(ctx, 0);
         // Ctrl with + and - changes the detail level instead.
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
         let mut app = Self {
@@ -118,6 +120,7 @@ impl App {
             job: None,
             space_checked: Instant::now(),
             icon: Arc::new(crate::icon()),
+            recoveries: 0,
         };
         match commands {
             Ok(commands) => {
@@ -134,6 +137,22 @@ impl App {
             }
         }
         app
+    }
+
+    /// Moves on to a new window, after the graphics card took the last one.
+    pub fn recover(&mut self, ctx: &Context, reason: String) {
+        self.recoveries += 1;
+        toolbar::install_icons(ctx, self.recoveries);
+        for view in &mut self.views {
+            view.forget_image();
+            let viewport = own_viewport(view.id);
+            let last = ctx.input(|i| i.raw.viewports.get(&viewport).cloned());
+            if let (Some(window), Some(last)) = (&mut view.window, last) {
+                window.position = last.outer_rect.map(|rect| rect.min).or(window.position);
+                window.size = last.inner_rect.map(|rect| rect.size()).or(window.size);
+            }
+        }
+        self.log(format!("The window was opened again after the graphics card failed: {reason}"));
     }
 
     fn log(&mut self, text: String) {
@@ -254,7 +273,7 @@ impl App {
     fn detach(&mut self, id: u64, position: Option<Pos2>) {
         let index = self.docked().iter().position(|&docked| docked == id);
         if let Some(view) = self.view(id) {
-            view.window = Some(OwnWindow { position });
+            view.window = Some(OwnWindow { position, size: None });
         }
         self.fix_active(index.unwrap_or(0));
     }
@@ -476,12 +495,12 @@ impl App {
             let mut builder = ViewportBuilder::default()
                 .with_title(format!("{title} - RustSniffer"))
                 .with_icon(Arc::clone(&self.icon))
-                .with_inner_size([1000.0, 720.0])
+                .with_inner_size(window.size.unwrap_or(vec2(1000.0, 720.0)))
                 .with_min_inner_size([420.0, 300.0]);
             if let Some(position) = window.position {
                 builder = builder.with_position(position);
             }
-            let viewport = ViewportId::from_hash_of(("view", id));
+            let viewport = own_viewport(id);
             ctx.show_viewport_immediate(viewport, builder, |ui, _| self.own_window(ui, id));
         }
     }
@@ -795,7 +814,7 @@ impl App {
 
 impl App {
     /// Work that must go on while all windows are minimized.
-    fn background(&mut self, ctx: &Context) {
+    pub fn background(&mut self, ctx: &Context) {
         self.poll_opening(ctx);
         self.run_outputs(ctx);
         if self.space_checked.elapsed() > SPACE_INTERVAL {
@@ -812,7 +831,7 @@ impl App {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui) {
+    pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll_menu(&ctx);
         self.accept_drops(&ctx);
@@ -837,14 +856,9 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.background(ctx);
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.show(ui);
-    }
+/// Window of a view that is not a tab.
+fn own_viewport(view: u64) -> ViewportId {
+    ViewportId::from_hash_of(("view", view))
 }
 
 fn start_screen(ui: &mut Ui, start: &mut Start) -> Vec<Request> {
@@ -1227,6 +1241,32 @@ mod tests {
         for title in ["Settings", "Export", "Log", "Filters", "Command line", "New view"] {
             assert!(h.shows(title), "{title}");
         }
+    }
+
+    #[test]
+    fn a_new_window_gets_everything_again() {
+        let dir = TempDir::new("recover");
+        let mut h = Harness::new(&["scan", &dir.path("")]);
+        h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
+        // Letters are sent to the graphics card once, and then only new ones.
+        let sends_all_letters = |h: &mut Harness| {
+            let app = &mut h.app;
+            let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| app.show(ui));
+            let letters = output.textures_delta.set.get(&egui::TextureId::default());
+            let all = letters.is_some_and(|deltas| deltas.iter().any(|delta| delta.is_whole()));
+            output.textures_delta.clear();
+            all
+        };
+        assert!(!sends_all_letters(&mut h));
+        for _ in 0..2 {
+            let ctx = h.ctx.clone();
+            h.app.recover(&ctx, "driver restarted".into());
+            assert!(sends_all_letters(&mut h));
+        }
+        assert_eq!(h.app.views.len(), 1);
+        assert!(h.app.log.last().unwrap().1.contains("driver restarted"));
+        h.frame(vec![]);
+        assert!(h.shows("music"));
     }
 
     #[test]
