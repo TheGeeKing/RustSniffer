@@ -3159,6 +3159,7 @@ dependencies = [
 name = "rustsniffer"
 version = "1.0.0"
 dependencies = [
+ "aws-lc-rs",
  "chrono",
  "eframe",
  "egui-phosphor",

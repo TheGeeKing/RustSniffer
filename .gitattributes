@@ -1,0 +1,3 @@
+# Must not change by a byte.
+*.der binary
+*.sig binary

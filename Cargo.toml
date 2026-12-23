@@ -6,6 +6,7 @@ description = "Fast disk space visualizer"
 default-run = "rustsniffer"
 
 [dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 eframe = "0.38.1"
 egui-phosphor = { version = "0.15.0", default-features = false, features = ["fill"] }

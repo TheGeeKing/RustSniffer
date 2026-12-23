@@ -10,6 +10,7 @@ use std::process::Command;
 use std::time::Duration;
 use std::{fmt, io, process, thread};
 
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
 use ureq::Agent;
 use ureq::config::Config;
@@ -21,6 +22,10 @@ const RELEASES: &str = "https://github.com/TheGeeKing/RustSniffer/releases";
 /// Set when the release workflow builds the program, to the name that its files
 /// have there. Programs built from source do not replace themselves.
 const PLATFORM: Option<&str> = option_env!("RUSTSNIFFER_PLATFORM");
+/// Belongs to the private key that signs the releases. Programs that are already
+/// installed only accept releases signed with it.
+const PUBLIC_KEY: &[u8] = include_bytes!("../packaging/update-key.der");
+const SUMS: &str = "SHA256SUMS";
 const ARCHIVE: &str = if cfg!(target_os = "linux") { "tar.gz" } else { "zip" };
 /// What the archives contain, apart from the read me.
 const CONTENT: &str = if cfg!(windows) {
@@ -122,7 +127,12 @@ pub fn download(version: Version) -> Result<Staged, String> {
             .and_then(|r| r.into_body().into_with_config().limit(MAX_BYTES).read_to_vec())
             .map_err(|e| format!("Cannot download {file}: {e}"))
     };
-    let sums = get("SHA256SUMS")?;
+    let sums = get(SUMS)?;
+    // The names in the list contain the version, so the list of another release
+    // is of no use here.
+    if !is_signed(&sums, &get(&format!("{SUMS}.sig"))?, PUBLIC_KEY) {
+        return Err(format!("{SUMS} is not signed by the author of the program"));
+    }
     let bytes = get(&archive)?;
     if !is_intact(&bytes, &archive, &String::from_utf8_lossy(&sums)) {
         return Err(format!("{archive} does not match its checksum"));
@@ -143,6 +153,11 @@ fn agent(timeout: Duration, redirects: u32) -> Agent {
         .max_redirects(redirects)
         .build()
         .new_agent()
+}
+
+/// Whether the signature was made with the private key of `public_key`.
+fn is_signed(bytes: &[u8], signature: &[u8], public_key: &[u8]) -> bool {
+    UnparsedPublicKey::new(&ED25519, public_key).verify(bytes, signature).is_ok()
 }
 
 /// Compares a file with its line in a list written by `sha256sum`.
@@ -317,6 +332,8 @@ pub fn restart() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+
     use super::*;
 
     /// Folder with a program in it, deleted at the end of a test.
@@ -376,6 +393,28 @@ mod tests {
         assert!(!is_intact(b"abc", "b.zip", &sums));
         assert!(!is_intact(b"abc", "zip", &sums));
         assert!(!is_intact(b"abc", "a.zip", ""));
+    }
+
+    #[test]
+    fn only_the_right_key_signs() {
+        let [ours, other] = [(); 2].map(|()| Ed25519KeyPair::generate().unwrap());
+        let public_key = ours.public_key().as_ref();
+        let signature = ours.sign(b"sums");
+        assert!(is_signed(b"sums", signature.as_ref(), public_key));
+        assert!(!is_signed(b"other", signature.as_ref(), public_key));
+        assert!(!is_signed(b"sums", other.sign(b"sums").as_ref(), public_key));
+        assert!(!is_signed(b"sums", b"", public_key));
+    }
+
+    /// Made by the commands in the release workflow, with a key only used here.
+    #[test]
+    fn reads_keys_and_signatures_of_openssl() {
+        let public_key = include_bytes!("../tests/signature/key.der");
+        let signature = include_bytes!("../tests/signature/message.sig");
+        assert!(is_signed(b"message", signature, public_key));
+        // The real key has the same format, so it is a key at all.
+        assert_eq!(PUBLIC_KEY.len(), public_key.len());
+        assert_eq!(PUBLIC_KEY[..12], public_key[..12]);
     }
 
     #[test]
