@@ -260,8 +260,11 @@ fn closed_folders_are_added_without_a_new_scan() {
     assert_eq!((scan.unreadable(), scan.log_total()), (1, 1));
     read(Box::new(|_| Ok(Command::new("whoami").spawn()?.into())));
     assert_eq!((scan.unreadable(), scan.log_total()), (1, 2));
-    read(Box::new(launch_helper));
-    assert_eq!((scan.unreadable(), size(&scan, "")), (1, Some(100)));
+    // Run by an administrator, the helper may read everything right away.
+    if !elevated::is_admin() {
+        read(Box::new(launch_helper));
+        assert_eq!((scan.unreadable(), size(&scan, "")), (1, Some(100)));
+    }
 
     // The helper has rights that the scan did not have.
     set_closed(&closed, false);
