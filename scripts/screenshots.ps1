@@ -73,7 +73,8 @@ try {
     if ($LASTEXITCODE) { throw 'The mock drive was not written' }
     foreach ($name in $shots.Keys) {
         $shots[$name] + 'show_free = true' | Set-Content "$work\rustsniffer.toml"
-        $process = Start-Process "$work\rustsniffer.exe" "load `"$work\Mock drive.rsnif`"" -PassThru
+        # The pictures show this path. A relative one keeps your user name out of them.
+        $process = Start-Process "$work\rustsniffer.exe" 'load "Mock drive.rsnif"' -WorkingDirectory $work -PassThru
         try {
             $window = Find-Window $process
             Start-Sleep 3
