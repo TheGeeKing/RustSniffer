@@ -1,38 +1,86 @@
 # RustSniffer
 
-A fast disk space visualizer for Windows, written in Rust. Folders are nested boxes sized by the space they use.
-
-## Use
+A fast disk space visualizer for Windows, written in Rust. Folders are nested boxes sized by the space they use, in the spirit of SpaceSniffer.
 
 ```powershell
-cargo run --release                  # choose a drive or folder
+cargo run --release                  # choose drives, folders or a snapshot
 cargo run --release -- C:\Windows    # scan a folder right away
 ```
 
+## Features
+
+- Shows results while scanning, and follows changes on disk afterwards. Changed elements blink.
+- Filters by name, folder, size, age, attributes, file type and color tag
+- Free space, and space that was not scanned or not accessible
+- Several views, as tabs or side by side. Views on the same drive share one scan.
+- The Explorer context menu on any element
+- Snapshots of a scan to open later, and lists written by `du -a`
+- Text reports with editable templates and a preview
+- Optional scan of NTFS alternate data streams
+
+## Mouse and keyboard
+
 | Input | Action |
 | --- | --- |
-| Double-click | Zoom into a folder |
-| Backspace, mouse back button | Zoom out |
-| `+` / `-` | Show more or fewer levels |
-| Right-click | Show in Explorer, copy path |
-| F5 | Scan again |
+| Click | Select, and open one more level |
+| Double-click | Zoom in |
+| Right-click | Explorer menu |
+| Backspace, Shift+Backspace, mouse side buttons | Back and forward |
+| Ctrl+Up, Ctrl+Home | Up one level, home |
+| Ctrl + and - | More or less detail |
+| 1 to 4 | Tag the element under the mouse red, yellow, green or blue. The same key again removes it. |
+| 0 | Clear the tags in the zoomed folder |
+| Ctrl+T, Ctrl+F, Ctrl+U | File type colors, free space, unknown space |
+| F5 | Scan again, or stop |
+| Ctrl+N, Ctrl+Tab, Ctrl+W | New, next and close view |
+
+You can also drop folders and snapshots on the window.
+
+## Filters
+
+Separate parts with `;`. A leading `|` excludes. Names, types and tags are alternatives to each other, and all other parts must hold too.
+
+| Filter | Shows |
+| --- | --- |
+| `*.jpg;*.gif` | Files with either name |
+| `\|*.jpg` | Everything else |
+| `\temp` | Files in folders with this name, at any depth |
+| `>100mb`, `logical<1kb` | By size on disk or file length |
+| `>1year`, `access<2weeks` | By age: modified (default), `creation` or `access` |
+| `:red`, `:tag:red+green-blue` | By tag |
+| `:attr:hidden+system` | By attribute |
+| `:class:Video` | By file type, as defined in the settings |
+
+## Command line
+
+```powershell
+rustsniffer scan "C:\;D:\" filter "*.jpg;>1mb"
+rustsniffer scan C:\ export "Grouped by folder" C:\report.txt save C:\scan.rsnif autoclose
+rustsniffer load C:\scan.rsnif
+```
+
+`rustsniffer help` lists all commands. Exports run once the scans are done.
+
+## Settings
+
+Stored in `%APPDATA%\RustSniffer\rustsniffer.toml`. For a portable copy, put a `rustsniffer.toml` next to the program and it is used instead.
 
 ## How sizes are counted
 
 - **On disk** is the allocated space, so compressed, sparse and cloud-only files count for what they really use. **Logical** is the file length.
-- On NTFS, a file with several hard links counts once, under whichever link is read first.
+- On NTFS, a file with several hard links counts once, under whichever link is read first. If that link is deleted while the scan is open, the others count as zero until the next scan.
 - Junctions and symbolic links are listed but not followed.
-- Folders you have no right to read count as zero. The status bar shows how many there are.
-- Space used by the file system itself is not included, so totals are below what Windows reports for a drive.
+- Folders you have no right to read count as zero. Run as administrator to include most of them.
+
+## Differences from SpaceSniffer
+
+- Snapshots use a format of their own (`.rsnif`). SpaceSniffer's `.sns` files cannot be opened, as the format is not documented.
+- Live updates need a file system that reports changes, which some network drives do not.
+
+See the [roadmap](ROADMAP.md) for what comes next.
 
 ## Benchmark
 
 ```powershell
 cargo run --release --bin scan -- C:\ [threads]
 ```
-
-## Planned
-
-- Read the NTFS file table directly for much faster scans
-- WinDirStat-style view: folder tree, file types and treemap
-- Live updates, filters, delete to Recycle Bin
