@@ -6,7 +6,7 @@ use std::mem::{offset_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -40,16 +40,30 @@ impl Watcher {
     pub(crate) fn start(shared: &Arc<Shared>) -> io::Result<Self> {
         let dir = win::open(&shared.root, FILE_LIST_DIRECTORY, FILE_FLAG_OVERLAPPED)?;
         let mut reader = Reader::new(dir)?;
-        // Changes are recorded from here on.
-        reader.request()?;
         let stop = Arc::new(event()?);
         let thread = {
             let (stop, shared) = (Arc::clone(&stop), Arc::downgrade(shared));
-            thread::Builder::new()
-                .name("watch".into())
-                .spawn(move || watch(reader, &stop, &shared))?
+            let (started, result) = mpsc::channel();
+            let thread = thread::Builder::new().name("watch".into()).spawn(move || {
+                // Windows cancels requests when the thread that made them ends,
+                // so all of them have to come from this one.
+                let request = reader.request();
+                let is_watching = request.is_ok();
+                let _ = started.send(request);
+                if is_watching {
+                    watch(reader, &stop, &shared);
+                }
+            })?;
+            // Changes are recorded from here on.
+            result.recv().map_err(io::Error::other)??;
+            thread
         };
         Ok(Self { stop, thread: Some(thread) })
+    }
+
+    /// False once watching ended because of an error.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
     }
 }
 

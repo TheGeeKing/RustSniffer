@@ -217,7 +217,7 @@ impl Scan {
     }
 
     pub fn is_watching(&self) -> bool {
-        self.watcher.is_some()
+        self.watcher.as_ref().is_some_and(Watcher::is_running)
     }
 
     /// Changes were lost, so only a new scan can bring the view up to date.

@@ -191,6 +191,21 @@ fn live_changes_show_up() {
 }
 
 #[test]
+fn live_updates_outlast_the_thread_that_started_them() {
+    let dir = TempDir::new("live-thread");
+    fs::write(dir.0.join("a"), vec![1; 100]).unwrap();
+    let path = dir.0.clone();
+    let start = move || Scan::start(&path, Options::default()).unwrap();
+    let scan = std::thread::spawn(start).join().unwrap();
+    scan.wait();
+    // Windows ends requests of a finished thread a moment later.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(scan.is_watching());
+    fs::write(dir.0.join("b"), vec![1; 250]).unwrap();
+    eventually("create", || size(&scan, "b") == Some(250));
+}
+
+#[test]
 fn streams_are_listed_when_asked() {
     let dir = TempDir::new("streams");
     fs::write(dir.0.join("file"), vec![1; 10]).unwrap();
