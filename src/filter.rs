@@ -365,6 +365,9 @@ pub struct Filtered {
     epoch: u64,
     /// Position in the change log of the tree.
     changes_seen: usize,
+    /// Position of each node in `totals`. Most filters leave out nearly all
+    /// files, and those share the first one, which is empty.
+    places: Vec<u32>,
     totals: Vec<Totals>,
     states: Vec<u8>,
 }
@@ -375,7 +378,8 @@ impl Filtered {
             filter,
             epoch: tree.epoch,
             changes_seen: tree.changes.len(),
-            totals: Vec::new(),
+            places: Vec::new(),
+            totals: vec![Totals::default()],
             states: Vec::new(),
         }
     }
@@ -387,11 +391,11 @@ impl Filtered {
 
     /// Fraction of the tree looked at so far.
     pub fn progress(&self, tree: &Tree) -> f32 {
-        self.totals.len() as f32 / tree.len() as f32
+        self.places.len() as f32 / tree.len() as f32
     }
 
     pub fn get(&self, id: NodeId) -> Totals {
-        self.totals.get(id as usize).copied().unwrap_or_default()
+        self.places.get(id as usize).map_or_else(Totals::default, |&at| self.totals[at as usize])
     }
 
     /// Looks at up to `budget` more nodes. Returns true once caught up.
@@ -404,19 +408,19 @@ impl Filtered {
             self.changes_seen += 1;
             budget -= 1;
             // Nodes not reached yet will be read in their current form.
-            if (id as usize) < self.totals.len() && !tree.node(id).is_dir() {
-                let old = self.totals[id as usize];
+            if (id as usize) < self.places.len() && !tree.node(id).is_dir() {
+                let old = self.get(id);
                 self.set(tree, id, old);
             }
         }
-        while budget > 0 && self.totals.len() < tree.len() {
-            let id = self.totals.len() as NodeId;
-            self.totals.push(Totals::default());
+        while budget > 0 && self.places.len() < tree.len() {
+            let id = self.places.len() as NodeId;
+            self.places.push(0);
             self.states.push(0);
             self.set(tree, id, Totals::default());
             budget -= 1;
         }
-        self.changes_seen == tree.changes.len() && self.totals.len() == tree.len()
+        self.changes_seen == tree.changes.len() && self.places.len() == tree.len()
     }
 
     /// Evaluates a node and passes the difference on to its parents.
@@ -445,7 +449,12 @@ impl Filtered {
         }
         let mut current = Some(id);
         while let Some(id) = current {
-            let totals = &mut self.totals[id as usize];
+            let place = &mut self.places[id as usize];
+            if *place == 0 {
+                *place = self.totals.len() as u32;
+                self.totals.push(Totals::default());
+            }
+            let totals = &mut self.totals[*place as usize];
             totals.on_disk = totals.on_disk.wrapping_sub(old.on_disk).wrapping_add(new.on_disk);
             totals.logical = totals.logical.wrapping_sub(old.logical).wrapping_add(new.logical);
             totals.files = totals.files.wrapping_sub(old.files).wrapping_add(new.files);
