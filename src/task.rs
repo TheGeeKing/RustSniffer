@@ -18,6 +18,7 @@ impl<T: Send + 'static> Task<T> {
         Self(receiver)
     }
 
+    #[cfg(windows)]
     pub fn from_receiver(receiver: Receiver<T>) -> Self {
         Self(receiver)
     }

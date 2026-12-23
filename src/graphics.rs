@@ -52,7 +52,8 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
     let (mut attempts, mut opened) = (0, Instant::now());
     // Each of these loads the drivers of every graphics card, so more than one
     // costs a lot of memory.
-    let mut backends = Some(Backends::from_env().unwrap_or(Backends::VULKAN));
+    let preferred = if cfg!(target_os = "macos") { Backends::METAL } else { Backends::VULKAN };
+    let mut backends = Some(Backends::from_env().unwrap_or(preferred));
     loop {
         let options = options(place.borrow().clone(), backends);
         let start = |cc: &eframe::CreationContext| {

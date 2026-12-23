@@ -1,10 +1,13 @@
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::io::OwnedHandle;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
 
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use rustsniffer::elevated::{self, Launch};
 use rustsniffer::scan::{Options, Pass, Scan};
 use rustsniffer::tree::{NodeId, ROOT, SizeMode, Tree, flags};
@@ -74,6 +77,7 @@ fn reads_directories_larger_than_one_buffer() {
     assert_eq!(tree.node(ROOT).size(SizeMode::Logical), 2000);
 }
 
+#[cfg(windows)]
 #[test]
 fn reads_paths_longer_than_max_path() {
     let dir = TempDir::new("long");
@@ -101,6 +105,7 @@ fn hard_links_count_once() {
     assert_eq!(tree.node(ROOT).size(SizeMode::Logical), 50_000);
 }
 
+#[cfg(windows)]
 #[test]
 fn junctions_are_listed_but_not_followed() {
     let dir = TempDir::new("junction");
@@ -158,7 +163,7 @@ fn rescans_pick_up_changes_and_keep_hard_links_right() {
     scan.rescan_folder(sub);
     eventually("folder rescan", || !scan.is_running(Pass::Folder));
     assert_eq!(size(&scan, ""), Some(50_300));
-    assert_eq!(size(&scan, "sub/old".replace('/', "\\").as_str()), None);
+    assert_eq!(size(&scan, &format!("sub{MAIN_SEPARATOR}old")), None);
 
     scan.rescan();
     scan.wait();
@@ -208,6 +213,7 @@ fn live_updates_outlast_the_thread_that_started_them() {
 }
 
 /// Takes the right to list a folder away from everyone, or gives it back.
+#[cfg(windows)]
 fn set_closed(folder: &Path, closed: bool) {
     let mut command = Command::new("icacls");
     command.arg(folder);
@@ -219,11 +225,13 @@ fn set_closed(folder: &Path, closed: bool) {
 }
 
 /// Starts the helper without asking for administrator rights.
+#[cfg(windows)]
 fn launch_helper(pipe: &str) -> std::io::Result<OwnedHandle> {
     let program = env!("CARGO_BIN_EXE_rustsniffer");
     Ok(Command::new(program).args([elevated::COMMAND, pipe]).spawn()?.into())
 }
 
+#[cfg(windows)]
 #[test]
 fn closed_folders_are_added_without_a_new_scan() {
     let dir = TempDir::new("closed");
@@ -270,6 +278,7 @@ fn closed_folders_are_added_without_a_new_scan() {
     set_closed(&closed, false);
 }
 
+#[cfg(windows)]
 #[test]
 fn stopping_keeps_unread_folders_closed() {
     let dir = TempDir::new("closed-stop");
@@ -296,6 +305,7 @@ fn stopping_keeps_unread_folders_closed() {
     assert_eq!(scan.unreadable(), expected);
 }
 
+#[cfg(windows)]
 #[test]
 fn streams_are_listed_when_asked() {
     let dir = TempDir::new("streams");
@@ -312,9 +322,8 @@ fn streams_are_listed_when_asked() {
 
 #[test]
 fn stopping_ends_the_pass() {
-    let scan =
-        Scan::start(Path::new(r"C:\Windows"), Options { watch: false, ..Default::default() })
-            .unwrap();
+    let folder = Path::new(if cfg!(windows) { r"C:\Windows" } else { "/usr" });
+    let scan = Scan::start(folder, Options { watch: false, ..Default::default() }).unwrap();
     scan.stop(Pass::Full);
     scan.wait();
     assert!(!scan.is_running(Pass::Full));
@@ -322,4 +331,80 @@ fn stopping_ends_the_pass() {
     let revision = scan.tree().revision;
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(scan.tree().revision, revision);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_are_listed_but_not_followed() {
+    let dir = TempDir::new("symlink");
+    fs::create_dir(dir.0.join("real")).unwrap();
+    fs::write(dir.0.join("real/data"), vec![1; 7000]).unwrap();
+    std::os::unix::fs::symlink(&dir.0, dir.0.join("loop")).unwrap();
+
+    let scan = scan(&dir.0);
+    let tree = scan.tree();
+    let link = find(&tree, "loop");
+    assert_ne!(tree.node(link).flags & flags::LINK, 0);
+    assert_eq!(tree.children(link).count(), 0);
+    assert_eq!(tree.node(find(&tree, "real")).size(SizeMode::Logical), 7000);
+}
+
+#[cfg(unix)]
+#[test]
+fn other_volumes_are_not_followed() {
+    let scan = scan(Path::new("/dev"));
+    let tree = scan.tree();
+    // A volume of its own on Linux, and a folder of the same one on macOS.
+    let expected = if cfg!(target_os = "linux") { 0 } else { tree.children(ROOT).count() };
+    if let Some(volume) = tree.find("pts") {
+        assert!(tree.children(volume).count() <= expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_was_replaced_is_read_again() {
+    let dir = TempDir::new("live-replace");
+    fs::create_dir_all(dir.0.join("folder/old")).unwrap();
+    let scan = Scan::start(&dir.0, Options::default()).unwrap();
+    scan.wait();
+
+    // Within the time that changes are grouped.
+    fs::remove_dir_all(dir.0.join("folder")).unwrap();
+    fs::create_dir_all(dir.0.join("folder/new")).unwrap();
+    fs::write(dir.0.join("folder/new/a"), vec![1; 100]).unwrap();
+    eventually("replace", || size(&scan, "folder/new/a") == Some(100));
+    eventually("old contents", || size(&scan, "folder/old").is_none());
+
+    // The new folder reports its own changes.
+    fs::write(dir.0.join("folder/new/b"), vec![1; 50]).unwrap();
+    eventually("change inside", || size(&scan, "") == Some(150));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn names_only_differing_in_case_are_different_files() {
+    let dir = TempDir::new("case");
+    fs::write(dir.0.join("Makefile"), vec![1; 100]).unwrap();
+    let scan = Scan::start(&dir.0, Options::default()).unwrap();
+    scan.wait();
+    fs::write(dir.0.join("makefile"), vec![1; 20]).unwrap();
+    eventually("second file", || size(&scan, "") == Some(120));
+    assert_eq!(size(&scan, "Makefile"), Some(100));
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_folders_are_counted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("closed-unix");
+    let closed = dir.0.join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // The superuser can read it anyway.
+    let expected = fs::read_dir(&closed).is_err() as u64;
+    let scan = scan(&dir.0);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(scan.unreadable(), expected);
+    assert!(!scan.can_read_closed());
 }

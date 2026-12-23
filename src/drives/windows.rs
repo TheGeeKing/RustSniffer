@@ -1,5 +1,3 @@
-//! Drive discovery.
-
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
@@ -10,21 +8,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::FILE_NAMED_STREAMS;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_REMOTE;
 
+use super::{Drive, Space, Volume};
 use crate::win::until_nul;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Space {
-    pub total: u64,
-    pub free: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct Drive {
-    /// Root path such as `C:\`.
-    pub root: String,
-    pub label: String,
-    pub space: Space,
-}
 
 /// Lists mounted drives, skipping empty card readers and optical drives.
 /// Can block for a while on a disconnected network drive.
@@ -64,13 +49,6 @@ pub fn is_remote(path: &Path) -> bool {
     root_of(path).is_none_or(|root| unsafe { GetDriveTypeW(wide(&root).as_ptr()) == DRIVE_REMOTE })
 }
 
-pub struct Volume {
-    pub label: String,
-    pub is_ntfs: bool,
-    pub has_streams: bool,
-    pub cluster: u64,
-}
-
 /// Describes the volume holding an absolute path.
 pub fn volume(path: &Path) -> Option<Volume> {
     let root = wide(&root_of(path)?);
@@ -97,7 +75,7 @@ pub fn volume(path: &Path) -> Option<Volume> {
     }
     Some(Volume {
         label: until_nul(&label),
-        is_ntfs: until_nul(&file_system) == "NTFS",
+        has_file_ids: until_nul(&file_system) == "NTFS",
         has_streams: flags & FILE_NAMED_STREAMS != 0,
         cluster: (sectors as u64 * bytes as u64).max(1),
     })

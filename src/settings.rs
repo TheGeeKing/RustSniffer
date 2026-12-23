@@ -95,7 +95,9 @@ fn animation(ui: &mut Ui, config: &mut Config) {
 
 fn behavior(ui: &mut Ui, config: &mut Config) {
     ui.label("For new scans");
-    ui.checkbox(&mut config.scan_streams, "Scan alternate data streams (much slower)");
+    if cfg!(windows) {
+        ui.checkbox(&mut config.scan_streams, "Scan alternate data streams (much slower)");
+    }
     ui.checkbox(&mut config.live_updates, "Follow changes on disk");
     ui.separator();
     ui.checkbox(&mut config.blink, "Blink elements that change");

@@ -436,7 +436,7 @@ pub fn tooltip<T: std::ops::Deref<Target = Tree>>(
             ui.strong(if id == FREE { "Free space" } else { "Not scanned or not accessible" });
             let size = if id == FREE { input.free } else { input.unknown };
             ui.label(format::bytes(size.unwrap_or(0)));
-            if id == UNKNOWN {
+            if cfg!(windows) && id == UNKNOWN {
                 ui.weak("The status bar can read closed folders as administrator.");
             }
         });
@@ -637,7 +637,7 @@ mod tests {
 
     /// root { big { a.jpg, b.txt }, small }
     fn sample() -> Tree {
-        let mut tree = Tree::new("root");
+        let mut tree = Tree::new(r"C:\root");
         let dir = Entry { flags: flags::DIR, ..Default::default() };
         let big = tree.insert(ROOT, "big", &dir);
         tree.insert(ROOT, "small", &file(100));
@@ -863,7 +863,7 @@ mod tests {
     #[test]
     fn huge_folders_only_lay_out_what_is_visible() {
         let mut h = Harness::new();
-        h.tree = Tree::new("root");
+        h.tree = Tree::new(r"C:\root");
         h.tree.insert(ROOT, "large", &file(1_000_000_000));
         for _ in 0..200_000 {
             h.tree.insert(ROOT, "tiny", &file(1));

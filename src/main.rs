@@ -19,10 +19,12 @@ mod types;
 mod view;
 
 use eframe::egui;
+#[cfg(windows)]
 use rustsniffer::elevated;
 
 fn main() -> eframe::Result {
     let arguments = cli::arguments();
+    #[cfg(windows)]
     if let [command, pipe] = &arguments[..]
         && command == elevated::COMMAND
     {
@@ -31,6 +33,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let commands = cli::parse(arguments);
+    #[cfg(windows)]
     rustsniffer::win::enable_backup_privilege();
     let window = egui::ViewportBuilder::default()
         .with_icon(icon())

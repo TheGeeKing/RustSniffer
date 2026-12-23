@@ -6,28 +6,21 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY,
-};
-
 use crate::drives::{self, Space};
+#[cfg(windows)]
 use crate::elevated::{self, Helper, Launch};
+use crate::sys::{self, DirBuffer, FileInfo, RawName, RawPath};
 use crate::tree::{Entry, Listing, NodeId, ROOT, Tree, flags, same_name};
-use crate::watch::Watcher;
-use crate::win::{self, DirBuffer, FileInfo};
+use crate::watch::{Folders, Watcher};
 
 const MAX_THREADS: usize = 16;
 const MAX_LOG: usize = 5000;
-/// Set in reparse tags that point somewhere else (junctions, symlinks), as
-/// opposed to tags on real content such as OneDrive folders.
-const NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// Why a directory is being read. Lower values are served first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +59,7 @@ type Notify = Box<dyn Fn() + Send>;
 
 struct Job {
     node: NodeId,
-    path: Vec<u16>,
+    path: RawPath,
     pass: Pass,
     generation: u64,
 }
@@ -83,7 +76,7 @@ struct Queue {
 
 pub(crate) struct Shared {
     pub(crate) tree: Mutex<Tree>,
-    pub(crate) root: Vec<u16>,
+    pub(crate) root: RawPath,
     queue: Mutex<Queue>,
     wake: Condvar,
     /// Hard links seen so far. `None` where file ids are not reliable.
@@ -97,8 +90,9 @@ pub(crate) struct Shared {
     timing: Mutex<(Instant, Option<Duration>)>,
     /// Called after live changes and at the end of a pass.
     notify: Mutex<Option<Notify>>,
-    /// Set by the watcher when Windows dropped change notifications.
+    /// Set by the watcher when the system dropped change notifications.
     pub(crate) missed_changes: AtomicBool,
+    pub(crate) folders: Folders,
 }
 
 /// A scanned folder that can be refreshed and kept up to date. Dropping it
@@ -117,15 +111,16 @@ pub struct Scan {
 impl Scan {
     pub fn start(root: &Path, options: Options) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
-        let path = win::extended_path(&root);
+        let path = sys::raw_path(&root);
         // Report a bad root to the caller instead of showing an empty tree.
-        win::open(&path, FILE_LIST_DIRECTORY, 0)?;
+        sys::check_dir(&path)?;
 
         let volume = drives::volume(&root);
         let cluster =
             volume.as_ref().filter(|v| options.streams && v.has_streams).map(|v| v.cluster);
-        let ntfs = volume.is_some_and(|v| v.is_ntfs);
-        let shared = Arc::new(Shared::new(Tree::new(&root.to_string_lossy()), path, ntfs, cluster));
+        let hard_links = volume.is_some_and(|v| v.has_file_ids);
+        let tree = Tree::new(&root.to_string_lossy());
+        let shared = Arc::new(Shared::new(tree, path, hard_links, cluster));
 
         let threads = options.threads.unwrap_or_else(|| {
             thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, MAX_THREADS)
@@ -156,7 +151,7 @@ impl Scan {
 
     /// Wraps a tree loaded from a file.
     pub fn from_snapshot(tree: Tree, path: PathBuf, space: Option<Space>) -> Self {
-        let shared = Shared::new(tree, vec![0], false, None);
+        let shared = Shared::new(tree, RawPath::default(), false, None);
         shared.timing.lock().unwrap().1 = Some(Duration::ZERO);
         Self {
             shared: Arc::new(shared),
@@ -200,7 +195,7 @@ impl Scan {
             return;
         }
         self.stop(Pass::Folder);
-        let path = win::extended_path(Path::new(&self.tree().path(id)));
+        let path = sys::raw_path(Path::new(&self.tree().path(id)));
         self.shared.push(id, path, Pass::Folder);
     }
 
@@ -236,18 +231,19 @@ impl Scan {
     /// Whether a helper with more rights could read what is missing.
     pub fn can_read_closed(&self) -> bool {
         // Over a network, administrator rights on this computer do not help.
-        !self.is_snapshot && !self.remote && self.unreadable() > 0
+        cfg!(windows) && !self.is_snapshot && !self.remote && self.unreadable() > 0
     }
 
     /// Reads the folders that could not be read, and everything in them, through
     /// a helper process. Does nothing during a full pass.
+    #[cfg(windows)]
     pub fn read_closed(&self, launch: Launch) {
         if !self.can_read_closed() || self.is_running(Pass::Full) || self.is_running(Pass::Closed) {
             return;
         }
-        let folders: Vec<(NodeId, Vec<u16>)> = {
+        let folders: Vec<(NodeId, RawPath)> = {
             let tree = self.tree();
-            let path = |id| win::extended_path(Path::new(&tree.path(id)));
+            let path = |id| sys::raw_path(Path::new(&tree.path(id)));
             tree.unreadable_folders().into_iter().map(|id| (id, path(id))).collect()
         };
         let generation = self.shared.queue.lock().unwrap().generation[Pass::Closed as usize];
@@ -306,7 +302,7 @@ impl Drop for Scan {
 }
 
 impl Shared {
-    fn new(tree: Tree, root: Vec<u16>, hard_links: bool, stream_cluster: Option<u64>) -> Self {
+    fn new(tree: Tree, root: RawPath, hard_links: bool, stream_cluster: Option<u64>) -> Self {
         Self {
             tree: Mutex::new(tree),
             root,
@@ -319,6 +315,7 @@ impl Shared {
             log_total: AtomicU64::new(0),
             timing: Mutex::new((Instant::now(), None)),
             missed_changes: AtomicBool::new(false),
+            folders: Folders::default(),
             notify: Mutex::default(),
         }
     }
@@ -336,7 +333,7 @@ impl Shared {
         self.queue.lock().unwrap().pending[pass as usize] > 0
     }
 
-    pub(crate) fn push(&self, node: NodeId, path: Vec<u16>, pass: Pass) {
+    pub(crate) fn push(&self, node: NodeId, path: RawPath, pass: Pass) {
         let mut queue = self.queue.lock().unwrap();
         let generation = queue.generation[pass as usize];
         queue.pending[pass as usize] += 1;
@@ -366,6 +363,7 @@ impl Shared {
     }
 
     /// Next folder for the helper. `None` once the pass is over.
+    #[cfg(windows)]
     fn next_closed(&self, generation: u64) -> Option<Job> {
         let mut queue = self.queue.lock().unwrap();
         let i = Pass::Closed as usize;
@@ -394,7 +392,7 @@ impl Shared {
     }
 
     /// Queues the subfolders of a finished job.
-    fn complete(&self, job: &Job, subdirs: impl ExactSizeIterator<Item = (NodeId, Vec<u16>)>) {
+    fn complete(&self, job: &Job, subdirs: impl ExactSizeIterator<Item = (NodeId, RawPath)>) {
         let mut queue = self.queue.lock().unwrap();
         let i = job.pass as usize;
         if queue.generation[i] != job.generation {
@@ -437,27 +435,23 @@ impl Shared {
     }
 
     /// Whether a file's data is already counted through another hard link.
-    fn is_duplicate(&self, info: &FileInfo, pass: Pass, path: impl FnOnce() -> Vec<u16>) -> bool {
+    fn is_duplicate(&self, info: &FileInfo, pass: Pass, path: impl FnOnce() -> RawPath) -> bool {
         let Some(seen) = &self.seen_files else {
             return false;
         };
-        if seen.insert(info.file_id) {
+        if !info.may_have_links() || seen.insert(info.file_id) {
             return false;
         }
         // Later on, the file itself may be the one already seen. Closed folders
         // are read for the first time, and `stat` would fail on their files.
         matches!(pass, Pass::Full | Pass::Closed)
-            || matches!(win::stat(&path()), Ok(Some((_, links))) if links > 1)
+            || matches!(sys::stat(&path()), Ok(Some((_, links))) if links > 1)
     }
 
     /// Builds the entry for a listed or changed item. Also returns whether its
     /// contents should be read.
     fn entry(&self, info: &FileInfo) -> (Entry, bool) {
-        let is_dir = info.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        let is_link = info.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            && info.reparse_tag & NAME_SURROGATE != 0;
-        // Listing a cloud-only folder would make the provider download it.
-        let cloud_only = info.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0;
+        let (is_dir, is_link) = (info.is_dir(), info.is_link());
         let mut entry = Entry {
             created: info.created,
             modified: info.modified,
@@ -474,26 +468,23 @@ impl Shared {
             entry.logical = info.logical;
             entry.on_disk = info.on_disk;
         }
-        (entry, is_dir && !is_link && !cloud_only)
+        (entry, is_dir && !is_link && !info.is_elsewhere())
     }
 
     fn list_streams(
         &self,
-        path: &[u16],
+        path: &RawPath,
         name: &str,
         info: &FileInfo,
         mut each: impl FnMut(String, Entry),
     ) {
-        const ELSEWHERE: u32 = FILE_ATTRIBUTE_OFFLINE
-            | FILE_ATTRIBUTE_RECALL_ON_OPEN
-            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
         let Some(cluster) = self.stream_cluster else {
             return;
         };
-        if info.attributes & ELSEWHERE != 0 {
+        if !info.has_local_streams() {
             return;
         }
-        for (stream, size) in win::streams(path) {
+        for (stream, size) in sys::streams(path) {
             let entry = Entry {
                 logical: size,
                 on_disk: size.next_multiple_of(cluster),
@@ -507,10 +498,11 @@ impl Shared {
         }
     }
 
-    /// Brings one path up to date after a change notification.
-    pub(crate) fn refresh_path(&self, relative: &str) {
-        let path = win::join(&self.root, &relative.encode_utf16().collect::<Vec<_>>());
-        let Ok(found) = win::stat(&path) else {
+    /// Brings one path up to date after a change notification. `is_new` is for
+    /// a folder that may have taken the place of another one.
+    pub(crate) fn refresh_path(&self, relative: &str, is_new: bool) {
+        let path = sys::join_text(&self.root, relative);
+        let Ok(found) = sys::stat(&path) else {
             // Locked by the system. A later change will report it again.
             return;
         };
@@ -529,7 +521,7 @@ impl Shared {
         };
 
         let (entry, descend) = self.entry(&info);
-        let (dir, name) = relative.rsplit_once('\\').unwrap_or(("", relative));
+        let (dir, name) = relative.rsplit_once(MAIN_SEPARATOR).unwrap_or(("", relative));
         let mut streams = Vec::new();
         if entry.flags & flags::DIR == 0 {
             self.list_streams(&path, name, &info, |name, entry| streams.push((name, entry)));
@@ -543,6 +535,10 @@ impl Shared {
             Some(id) if tree.node(id).is_dir() == is_dir => {
                 if is_dir {
                     // Its contents report their own changes.
+                    if is_new && descend {
+                        drop(tree);
+                        self.push(id, path, Pass::Live);
+                    }
                     return;
                 }
                 let mut entry = entry;
@@ -562,6 +558,7 @@ impl Shared {
                 }
                 let mut entry = entry;
                 if !is_dir
+                    && info.may_have_links()
                     && let Some(seen) = &self.seen_files
                     && !seen.insert(info.file_id)
                     && links > 1
@@ -589,7 +586,7 @@ impl Shared {
 /// Finds a folder by relative path, adding any part not scanned yet.
 fn find_or_create(tree: &mut Tree, relative: &str) -> NodeId {
     let mut dir = ROOT;
-    for name in relative.split('\\').filter(|part| !part.is_empty()) {
+    for name in relative.split(MAIN_SEPARATOR).filter(|part| !part.is_empty()) {
         dir = match tree.find_child(dir, name) {
             Some(id) => id,
             None => {
@@ -619,7 +616,7 @@ fn remove_streams(tree: &mut Tree, file: NodeId) {
 fn worker(shared: &Shared) {
     let mut buffer = DirBuffer::default();
     let mut listing = Listing::default();
-    let mut subdirs: Vec<(usize, Vec<u16>)> = Vec::new();
+    let mut subdirs: Vec<(usize, RawPath)> = Vec::new();
     let mut ids = Vec::new();
 
     while let Some(job) = shared.next_job() {
@@ -636,7 +633,8 @@ fn worker(shared: &Shared) {
         subdirs.clear();
         let mut count = 0u32;
         let mut stopped = false;
-        let result = win::read_dir(&job.path, &mut buffer, |name, info| {
+        shared.folders.about_to_read(shared, &job.path);
+        let result = sys::read_dir(&job.path, &mut buffer, |name, info| {
             count += 1;
             if count.is_multiple_of(1024) && !shared.is_current(&job) {
                 stopped = true;
@@ -657,7 +655,7 @@ fn store(
     result: io::Result<()>,
     stopped: bool,
     listing: &Listing,
-    subdirs: &mut Vec<(usize, Vec<u16>)>,
+    subdirs: &mut Vec<(usize, RawPath)>,
     ids: &mut Vec<NodeId>,
 ) {
     {
@@ -668,7 +666,7 @@ fn store(
         tree.set_unreadable(job.node, result.is_err());
     }
     if let Err(error) = result {
-        shared.log(format!("Cannot read {}: {error}", display(&job.path)));
+        shared.log(format!("Cannot read {}: {error}", sys::display(&job.path)));
     }
     if ids.is_empty() {
         // Empty, or the folder was removed meanwhile.
@@ -678,6 +676,7 @@ fn store(
 }
 
 /// Serves the closed folders from one helper process.
+#[cfg(windows)]
 fn read_closed(shared: &Shared, launch: Launch, generation: u64) {
     if let Err(error) = try_read_closed(shared, launch, generation) {
         // The user knows about a prompt they refused.
@@ -688,6 +687,7 @@ fn read_closed(shared: &Shared, launch: Launch, generation: u64) {
     }
 }
 
+#[cfg(windows)]
 fn try_read_closed(shared: &Shared, launch: Launch, generation: u64) -> io::Result<()> {
     let mut helper = Helper::start(launch)?;
     let mut listing = Listing::default();
@@ -709,12 +709,12 @@ fn try_read_closed(shared: &Shared, launch: Launch, generation: u64) -> io::Resu
 fn add_entry(
     shared: &Shared,
     job: &Job,
-    name: &[u16],
+    name: &RawName,
     info: &FileInfo,
     listing: &mut Listing,
-    subdirs: &mut Vec<(usize, Vec<u16>)>,
+    subdirs: &mut Vec<(usize, RawPath)>,
 ) {
-    let path = || win::join(&job.path, name);
+    let path = || sys::join(&job.path, name);
     let (mut entry, descend) = shared.entry(info);
     if descend {
         subdirs.push((listing.len(), path()));
@@ -723,33 +723,18 @@ fn add_entry(
     if is_file && shared.is_duplicate(info, job.pass, path) {
         entry.flags |= flags::HARD_LINK_DUPLICATE;
     }
-    listing.push(decode(name), entry);
+    listing.push(sys::decode(name), entry);
     if is_file && shared.stream_cluster.is_some() {
-        let text: String = decode(name).collect();
+        let text: String = sys::decode(name).collect();
         shared.list_streams(&path(), &text, info, |name, entry| listing.push(name.chars(), entry));
     }
 }
 
-fn known_subdirs(tree: &Tree, job: &Job) -> Vec<(NodeId, Vec<u16>)> {
+fn known_subdirs(tree: &Tree, job: &Job) -> Vec<(NodeId, RawPath)> {
     tree.children(job.node)
         .filter(|&id| tree.node(id).flags & (flags::DIR | flags::LINK) == flags::DIR)
-        .map(|id| {
-            let name: Vec<u16> = tree.name(id).encode_utf16().collect();
-            (id, win::join(&job.path, &name))
-        })
+        .map(|id| (id, sys::join_text(&job.path, tree.name(id))))
         .collect()
-}
-
-fn decode(name: &[u16]) -> impl Iterator<Item = char> + '_ {
-    char::decode_utf16(name.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-}
-
-fn display(path: &[u16]) -> String {
-    let path = win::until_nul(path);
-    match path.strip_prefix(r"\\?\") {
-        Some(rest) => rest.strip_prefix(r"UNC\").map_or(rest.to_owned(), |r| format!(r"\\{r}")),
-        None => path,
-    }
 }
 
 /// Files seen so far. An id is a position in the file table of the volume and a
@@ -757,7 +742,8 @@ fn display(path: &[u16]) -> String {
 /// used without big gaps, so a plain table is far smaller than a set.
 struct SeenFiles {
     pages: Vec<OnceLock<Box<[AtomicU16]>>>,
-    /// Ids that do not fit in the table. None are known to exist.
+    /// Ids that do not fit in the table. On NTFS, none are known to exist.
+    /// Elsewhere all are here, but only those of files with several names.
     others: Mutex<HashSet<u64>>,
 }
 

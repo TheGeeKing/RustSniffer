@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Index, IndexMut};
+use std::path::MAIN_SEPARATOR;
 use std::time::{Duration, Instant};
 
 pub type NodeId = u32;
@@ -351,9 +352,24 @@ impl Tree {
 
     /// Finds a child by name, preferring an exact match over a different case.
     pub fn find_child(&self, dir: NodeId, name: &str) -> Option<NodeId> {
-        self.children(dir)
-            .find(|&id| self.name(id) == name)
-            .or_else(|| self.children(dir).find(|&id| same_name(self.name(id), name)))
+        let exact = self.children(dir).find(|&id| self.name(id) == name);
+        if exact.is_some() || CASE_MATTERS && self.separator() == '/' {
+            return exact;
+        }
+        self.children(dir).find(|&id| same_name(self.name(id), name))
+    }
+
+    /// What stands between the names in a path. A snapshot may come from
+    /// another system, so the root decides.
+    pub fn separator(&self) -> char {
+        let root = self.name(ROOT);
+        if root.starts_with('/') {
+            '/'
+        } else if root.contains('\\') || root.ends_with(':') {
+            '\\'
+        } else {
+            MAIN_SEPARATOR
+        }
     }
 
     /// Adds a node without linking it to its parent. `share` looks for its name
@@ -694,10 +710,11 @@ impl Tree {
 
     /// Full path of a node, starting with the scanned root.
     pub fn path(&self, id: NodeId) -> String {
+        let separator = self.separator();
         let mut path = String::new();
         for id in self.ancestry(id) {
-            if !path.is_empty() && !path.ends_with('\\') {
-                path.push('\\');
+            if !path.is_empty() && !path.ends_with(separator) {
+                path.push(separator);
             }
             path.push_str(self.name(id));
         }
@@ -707,7 +724,7 @@ impl Tree {
     /// Finds a node from a path relative to the root.
     pub fn find(&self, relative: &str) -> Option<NodeId> {
         relative
-            .split('\\')
+            .split(self.separator())
             .filter(|part| !part.is_empty())
             .try_fold(ROOT, |dir, name| self.find_child(dir, name))
     }
@@ -718,6 +735,9 @@ impl Tree {
         slots * size_of::<Slot>() + self.wide.capacity() * size_of::<Wide>() + self.names.capacity()
     }
 }
+
+/// Whether names that only differ in case are different files on this system.
+pub const CASE_MATTERS: bool = cfg!(target_os = "linux");
 
 /// Compares names the way Windows does, ignoring case.
 pub fn same_name(a: &str, b: &str) -> bool {
@@ -812,6 +832,18 @@ mod tests {
         assert!(tree.find("été").is_some());
         assert!(tree.is_within(tree.find("sub\\a").unwrap(), tree.find("sub").unwrap()));
         assert!(!tree.is_within(tree.find("c").unwrap(), tree.find("sub").unwrap()));
+    }
+
+    #[test]
+    fn paths_follow_the_system_of_the_root() {
+        for (root, expected) in [("/", "/a/b\\c"), ("/home", "/home/a/b\\c")] {
+            let mut tree = Tree::new(root);
+            let a = tree.insert(ROOT, "a", &dir());
+            let file = tree.insert(a, "b\\c", &file(1));
+            assert_eq!(tree.path(file), expected);
+            assert_eq!(tree.find("a/b\\c"), Some(file));
+            assert_eq!(tree.find("A").is_none(), CASE_MATTERS);
+        }
     }
 
     #[test]

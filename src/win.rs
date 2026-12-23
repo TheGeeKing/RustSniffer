@@ -17,7 +17,9 @@ use windows_sys::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FileAttributeTagInfo,
     FileIdBothDirectoryInfo, FileStandardInfo, FindClose, FindFirstStreamW, FindNextStreamW,
@@ -28,6 +30,13 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 
 /// Network redirectors reject larger directory buffers.
 const BUFFER_BYTES: usize = 64 * 1024;
+/// Set in reparse tags that point somewhere else (junctions, symlinks), as
+/// opposed to tags on real content such as OneDrive folders.
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// NUL-terminated path in the form given by `raw_path`.
+pub type RawPath = Vec<u16>;
+pub type RawName = [u16];
 
 /// A file as described by a directory listing or an open handle.
 pub struct FileInfo {
@@ -39,6 +48,36 @@ pub struct FileInfo {
     pub attributes: u32,
     pub reparse_tag: u32,
     pub file_id: u64,
+}
+
+impl FileInfo {
+    pub fn is_dir(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    /// Whether this only points to something else.
+    pub fn is_link(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && self.reparse_tag & NAME_SURROGATE != 0
+    }
+
+    /// Whether listing this folder would make a cloud provider download it.
+    pub fn is_elsewhere(&self) -> bool {
+        self.attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
+    }
+
+    /// Whether streams can be listed without downloading the file.
+    pub fn has_local_streams(&self) -> bool {
+        const ELSEWHERE: u32 = FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+        self.attributes & ELSEWHERE == 0
+    }
+
+    /// False if the file is known to have only one name. Listings do not tell.
+    pub fn may_have_links(&self) -> bool {
+        true
+    }
 }
 
 pub struct DirBuffer(Vec<u64>);
@@ -244,7 +283,7 @@ pub fn enable_backup_privilege() {
 
 /// Converts an absolute path to its `\\?\` form, which has no length limit and
 /// also allows names that Win32 would normally rewrite (trailing dots, `NUL`).
-pub fn extended_path(path: &Path) -> Vec<u16> {
+pub fn raw_path(path: &Path) -> Vec<u16> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     let text = path.as_os_str().to_string_lossy();
     let (prefix, skip) = if text.starts_with(r"\\?\") || text.starts_with(r"\\.\") {
@@ -255,6 +294,11 @@ pub fn extended_path(path: &Path) -> Vec<u16> {
         (r"\\?\", 0)
     };
     prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain([0]).collect()
+}
+
+/// Fails if a folder cannot be listed.
+pub fn check_dir(path: &[u16]) -> io::Result<()> {
+    open(path, FILE_LIST_DIRECTORY, 0).map(drop)
 }
 
 /// Joins a NUL-terminated directory path and a name, NUL-terminated again.
@@ -269,6 +313,23 @@ pub fn join(parent: &[u16], name: &[u16]) -> Vec<u16> {
     path.extend_from_slice(name);
     path.push(0);
     path
+}
+
+/// Like `join`, for a name or relative path from the tree.
+pub fn join_text(parent: &[u16], relative: &str) -> Vec<u16> {
+    join(parent, &relative.encode_utf16().collect::<Vec<_>>())
+}
+
+pub fn decode(name: &[u16]) -> impl Iterator<Item = char> + '_ {
+    char::decode_utf16(name.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+}
+
+pub fn display(path: &[u16]) -> String {
+    let path = until_nul(path);
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) => rest.strip_prefix(r"UNC\").map_or(rest.to_owned(), |r| format!(r"\\{r}")),
+        None => path,
+    }
 }
 
 pub fn until_nul(text: &[u16]) -> String {
@@ -290,7 +351,7 @@ mod tests {
     use super::*;
 
     fn extended(path: &str) -> String {
-        until_nul(&extended_path(Path::new(path)))
+        until_nul(&raw_path(Path::new(path)))
     }
 
     #[test]

@@ -1,8 +1,31 @@
 //! Command line, in the style of `scan C:\ filter *.jpg export "CSV" out.csv`.
 
+#[cfg(windows)]
 use windows::Win32::System::Environment::GetCommandLineW;
 
-pub const HELP: &str = r#"scan "<path>"
+#[cfg(windows)]
+macro_rules! examples {
+    () => {
+        r#"    rustsniffer C:\Windows
+    rustsniffer scan C:\ filter *.jpg;*.gif
+    rustsniffer scan C:\ filter *.jpg scan D:\;E:\ filter *.gif;>100kb
+    rustsniffer scan C:\ export "Grouped by folder" C:\report.txt autoclose"#
+    };
+}
+
+// Most shells give `;`, `*` and `>` a meaning of their own.
+#[cfg(not(windows))]
+macro_rules! examples {
+    () => {
+        r#"    rustsniffer /usr
+    rustsniffer scan / filter "*.jpg;*.gif"
+    rustsniffer scan / filter "*.jpg" scan "/home;/mnt" filter "*.gif;>100kb"
+    rustsniffer scan / export "Grouped by folder" report.txt autoclose"#
+    };
+}
+
+pub const HELP: &str = concat!(
+    r#"scan "<path>"
     Opens a view on a folder. Separate several paths with ;
 load "<file>"
     Opens a snapshot, or a list written by du. Separate several files with ;
@@ -18,10 +41,9 @@ help
     Shows this list
 
 Examples
-    rustsniffer C:\Windows
-    rustsniffer scan C:\ filter *.jpg;*.gif
-    rustsniffer scan C:\ filter *.jpg scan D:\;E:\ filter *.gif;>100kb
-    rustsniffer scan C:\ export "Grouped by folder" C:\report.txt autoclose"#;
+"#,
+    examples!()
+);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -58,6 +80,13 @@ pub struct Commands {
 }
 
 /// The arguments of this program.
+#[cfg(not(windows))]
+pub fn arguments() -> Vec<String> {
+    std::env::args_os().skip(1).map(|text| text.to_string_lossy().into_owned()).collect()
+}
+
+/// The arguments of this program.
+#[cfg(windows)]
 pub fn arguments() -> Vec<String> {
     // SAFETY: the returned string is NUL-terminated and lives as long as the process.
     let line = unsafe { GetCommandLineW().to_string() };
@@ -66,6 +95,7 @@ pub fn arguments() -> Vec<String> {
 
 /// Splits a command line at spaces outside quotes. Unlike the usual rules, a
 /// backslash never escapes a quote, so that `"C:\"` is a drive.
+#[cfg(windows)]
 fn split_arguments(line: &str) -> Vec<String> {
     let mut arguments = Vec::new();
     let mut current: Option<String> = None;
@@ -183,6 +213,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn quoted_drives_keep_their_backslash() {
         let line = r#""C:\my apps\rustsniffer.exe" scan "C:\;D:\"  filter "a b;>1mb" save "" "#;
@@ -193,8 +224,9 @@ mod tests {
 
     #[test]
     fn accepts_bare_paths_and_reports_mistakes() {
-        let commands = run(&[r"C:\Windows"]).unwrap();
-        assert_eq!(commands.requests[0].source, Source::Folder(r"C:\Windows".into()));
+        let folder = if cfg!(windows) { r"C:\Windows" } else { "/usr" };
+        let commands = run(&[folder]).unwrap();
+        assert_eq!(commands.requests[0].source, Source::Folder(folder.into()));
         assert!(run(&["scan"]).is_err());
         assert!(run(&["filter", "*.jpg"]).is_err());
         assert!(run(&["whatever"]).is_err());

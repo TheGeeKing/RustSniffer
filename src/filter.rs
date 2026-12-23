@@ -107,9 +107,9 @@ impl Filter {
             if part.is_empty() {
                 return Err("Nothing after |".into());
             }
-            if let Some(mask) = part.strip_prefix('\\') {
+            if let Some(mask) = part.strip_prefix(['\\', '/']) {
                 let list = if negated { &mut filter.not_folders } else { &mut filter.folders };
-                list.push(Mask::new(mask.trim_end_matches('\\')));
+                list.push(Mask::new(mask.trim_end_matches(['\\', '/'])));
                 continue;
             }
             let test = parse_test(part, classes)?;
@@ -429,7 +429,8 @@ impl Filtered {
         let inherited = node.parent().map_or(0, |parent| self.states[parent as usize]);
         let name = tree.name(id);
         // The root is a whole path, but only its last part is a folder name.
-        let name = if id == 0 { name.rsplit('\\').next().unwrap_or(name) } else { name };
+        let name =
+            if id == 0 { name.rsplit(tree.separator()).next().unwrap_or(name) } else { name };
         let state = self.filter.state(name, &node, inherited);
         self.states[id as usize] = state;
         if node.is_dir() {

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path};
 use std::sync::atomic::Ordering;
 
 use crate::drives::Space;
@@ -171,8 +171,9 @@ fn read_du(input: impl BufRead) -> io::Result<Tree> {
             .split_once(['\t', ' '])
             .and_then(|(size, path)| Some((size.parse::<u64>().ok()?, path.trim())))
             .ok_or_else(|| invalid("not a snapshot or a du list"))?;
-        let path = path.replace('/', "\\");
-        let path = path.trim_end_matches('\\').to_owned();
+        // Elsewhere, a backslash can be part of a name.
+        let path = if cfg!(windows) { path.replace('/', "\\") } else { path.to_owned() };
+        let path = path.trim_end_matches(MAIN_SEPARATOR).to_owned();
         let bytes = size.checked_mul(1024).filter(|&b| b <= i64::MAX as u64 / 4096);
         sizes.push((path, bytes.ok_or_else(|| invalid("sizes are too large"))?));
     }
@@ -183,15 +184,16 @@ fn read_du(input: impl BufRead) -> io::Result<Tree> {
 
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     for path in known.keys().filter(|path| **path != root) {
-        let inside = path.strip_prefix(root.as_str()).is_some_and(|r| r.starts_with('\\'));
-        let parent = path.rsplit_once('\\').map(|(parent, _)| parent);
+        let inside =
+            path.strip_prefix(root.as_str()).is_some_and(|r| r.starts_with(MAIN_SEPARATOR));
+        let parent = path.rsplit_once(MAIN_SEPARATOR).map(|(parent, _)| parent);
         match parent.filter(|parent| inside && known.contains_key(parent)) {
             Some(parent) => children.entry(parent).or_default().push(path),
             None => return Err(invalid("a path in the list is missing its folder")),
         }
     }
 
-    let mut tree = Tree::new(if root.is_empty() { "\\" } else { &root });
+    let mut tree = Tree::new(if root.is_empty() { MAIN_SEPARATOR_STR } else { &root });
     let file = |size| Entry { logical: size, on_disk: size, ..Default::default() };
     let mut stack = vec![(root.as_str(), ROOT)];
     while let Some((path, dir)) = stack.pop() {
@@ -285,8 +287,11 @@ mod tests {
     fn reads_du_lists() {
         let tree = read_du(&b"4\t./a/x\n10\t./a\n2\t./b\n12\t.\n"[..]).unwrap();
         let size = |path: &str| tree.node(tree.find(path).unwrap()).size(SizeMode::OnDisk);
-        assert_eq!((size(""), size("a"), size("a\\x")), (12 * 1024, 10 * 1024, 4096));
-        assert_eq!(size("a\\(files)"), 6 * 1024);
+        assert_eq!(
+            (size(""), size("a"), size(&format!("a{MAIN_SEPARATOR}x"))),
+            (12 * 1024, 10 * 1024, 4096)
+        );
+        assert_eq!(size(&format!("a{MAIN_SEPARATOR}(files)")), 6 * 1024);
         assert!(read_du(&b"hello world\n"[..]).is_err());
         assert!(read_du(&b""[..]).is_err());
     }

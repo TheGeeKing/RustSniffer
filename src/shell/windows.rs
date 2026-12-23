@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
+use eframe::egui::Context;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -27,17 +28,32 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCSTR, PCWSTR, Result, w};
 
+use super::Choice;
+use crate::task::{Task, poll};
+
 const WM_REQUEST: u32 = WM_APP + 1;
 const ZOOM: u32 = 1;
 const COPY_PATH: u32 = 2;
 const FIRST_SHELL: u32 = 100;
 const LAST_SHELL: u32 = 0x7fff;
 
-pub enum Choice {
-    Nothing,
-    Zoom,
-    CopyPath,
-    Failed(String),
+/// A menu that is open.
+pub struct Menu(Option<Task<Choice>>);
+
+impl Menu {
+    /// Opens the menu at the mouse. `is_live` adds the commands of Explorer.
+    pub fn open(ctx: &Context, path: String, is_live: bool) -> Self {
+        let ctx = ctx.clone();
+        let choice = show_menu(path, is_live, move || ctx.request_repaint());
+        Self(Some(Task::from_receiver(choice)))
+    }
+
+    /// Returns the choice once the menu closes.
+    pub fn poll(&mut self, _: &Context) -> Option<Choice> {
+        let choice = poll(&mut self.0);
+        // The menu thread can end without an answer.
+        choice.or_else(|| self.0.is_none().then_some(Choice::Nothing))
+    }
 }
 
 struct Request {
@@ -49,11 +65,7 @@ struct Request {
 }
 
 /// Shows the menu at the mouse. The choice arrives once the menu closes.
-pub fn show_menu(
-    path: String,
-    is_live: bool,
-    wake: impl Fn() + Send + 'static,
-) -> Receiver<Choice> {
+fn show_menu(path: String, is_live: bool, wake: impl Fn() + Send + 'static) -> Receiver<Choice> {
     static MENU_THREAD: OnceLock<Mutex<(Sender<Request>, isize)>> = OnceLock::new();
     let (reply, choice) = mpsc::channel();
     let thread = MENU_THREAD.get_or_init(|| {

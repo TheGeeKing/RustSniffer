@@ -10,6 +10,8 @@ use rustsniffer::snapshot;
 use crate::cli::{Request, Source, split_paths};
 use crate::task::{Task, poll};
 
+const EXAMPLE: &str = if cfg!(windows) { r"C:\Users;\\server\share" } else { "/home;/mnt/share" };
+
 #[derive(PartialEq)]
 enum Tab {
     Folders,
@@ -85,7 +87,7 @@ impl Start {
         }
         ui.separator();
         ui.label("Or folders, separated by ;");
-        let entered = path_field(ui, &mut self.paths, r"C:\Users;\\server\share", |ctx| {
+        let entered = path_field(ui, &mut self.paths, EXAMPLE, |ctx| {
             if self.folder_dialog.is_none() {
                 let pick = || rfd::FileDialog::new().pick_folder();
                 self.folder_dialog = Some(Task::new(ctx, pick));

@@ -241,17 +241,30 @@ pub fn path() -> PathBuf {
     let portable = env::current_exe().ok().map(|exe| exe.with_file_name(FILE_NAME));
     match portable {
         Some(path) if path.exists() => path,
-        _ => env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("RustSniffer")
-            .join(FILE_NAME),
+        _ => data_dir().unwrap_or_default().join("RustSniffer").join(FILE_NAME),
     }
+}
+
+/// Where programs keep their settings on this system.
+fn data_dir() -> Option<PathBuf> {
+    let variable = |name| env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    if cfg!(windows) {
+        variable("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        Some(variable("HOME")?.join("Library/Application Support"))
+    } else {
+        variable("XDG_CONFIG_HOME").or_else(|| Some(variable("HOME")?.join(".config")))
+    }
+}
+
+/// Name without that of a stream. Elsewhere, a colon can be part of a name.
+fn file_part(name: &str) -> &str {
+    if cfg!(windows) { name.split(':').next().unwrap_or(name) } else { name }
 }
 
 /// Extension of a file name in lowercase. Streams use the one of their file.
 pub fn extension(name: &str) -> Option<String> {
-    let name = name.split(':').next().unwrap_or(name);
+    let name = file_part(name);
     name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).filter(|e| !e.is_empty())
 }
 
@@ -262,7 +275,7 @@ pub fn class_of(
     classes: &HashMap<String, usize>,
     buffer: &mut String,
 ) -> Option<usize> {
-    let name = name.split(':').next().unwrap_or(name);
+    let name = file_part(name);
     let (_, extension) = name.rsplit_once('.')?;
     buffer.clear();
     if extension.is_ascii() {
@@ -326,7 +339,8 @@ mod tests {
     #[test]
     fn finds_extensions() {
         assert_eq!(extension("a.tar.GZ").as_deref(), Some("gz"));
-        assert_eq!(extension("a.txt:zone").as_deref(), Some("txt"));
+        let with_colon = if cfg!(windows) { "txt" } else { "txt:zone" };
+        assert_eq!(extension("a.txt:zone").as_deref(), Some(with_colon));
         assert_eq!(extension("Makefile"), None);
     }
 }

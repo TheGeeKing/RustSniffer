@@ -12,13 +12,13 @@ use rustsniffer::config::Config;
 use rustsniffer::format;
 use rustsniffer::scan::{Options, Pass, Scan};
 use rustsniffer::snapshot;
-use rustsniffer::tree::{NodeId, same_name};
+use rustsniffer::tree::{CASE_MATTERS, NodeId, same_name};
 
 use crate::cli::{self, Commands, Request, Source};
 use crate::map::{self, Action};
 use crate::report::{self, Job, ReportWindow};
 use crate::settings::SettingsWindow;
-use crate::shell::{self, Choice};
+use crate::shell::{Choice, Menu};
 use crate::start::Start;
 use crate::tabs::{self, Tab};
 use crate::task::{Task, poll};
@@ -39,7 +39,7 @@ struct Opening {
 struct OpenMenu {
     view: u64,
     node: NodeId,
-    choice: Option<Task<Choice>>,
+    menu: Menu,
 }
 
 pub struct App {
@@ -590,8 +590,16 @@ impl App {
                 }
                 ui.ctx().request_repaint();
             }
-            Some(Action::Menu(node)) if self.menu.is_none() => self.open_menu(ui.ctx(), id, node),
+            // A menu of our own just moves to the next element.
+            Some(Action::Menu(node)) if cfg!(unix) || self.menu.is_none() => {
+                self.open_menu(ui.ctx(), id, node);
+            }
             _ => {}
+        }
+        // Part of the window that this view is in.
+        #[cfg(unix)]
+        if self.menu.as_ref().is_some_and(|menu| menu.view == id) {
+            self.poll_menu(ui.ctx());
         }
     }
 
@@ -610,25 +618,23 @@ impl App {
                 None => path,
             }
         };
-        let wake = ctx.clone();
-        let choice = shell::show_menu(path, !scan.is_snapshot, move || wake.request_repaint());
-        self.menu = Some(OpenMenu { view, node, choice: Some(Task::from_receiver(choice)) });
+        self.menu = Some(OpenMenu { view, node, menu: Menu::open(ctx, path, !scan.is_snapshot) });
     }
 
     fn poll_menu(&mut self, ctx: &Context) {
         let Some(menu) = &mut self.menu else {
             return;
         };
-        let choice = poll(&mut menu.choice);
+        let Some(choice) = menu.menu.poll(ctx) else {
+            return;
+        };
         let (id, node) = (menu.view, menu.node);
-        if menu.choice.is_none() {
-            self.menu = None;
-        }
+        self.menu = None;
         let view = self.views.iter_mut().find(|view| view.id == id);
         match (choice, view) {
-            (Some(Choice::Zoom), Some(view)) => view.zoom_to(node),
-            (Some(Choice::CopyPath), Some(view)) => ctx.copy_text(view.scan.tree().path(node)),
-            (Some(Choice::Failed(error)), _) => self.report_error(format!("Menu: {error}")),
+            (Choice::Zoom, Some(view)) => view.zoom_to(node),
+            (Choice::CopyPath, Some(view)) => ctx.copy_text(view.scan.tree().path(node)),
+            (Choice::Failed(error), _) => self.report_error(format!("Menu: {error}")),
             _ => {}
         }
     }
@@ -835,6 +841,7 @@ impl App {
 
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
         self.poll_menu(&ctx);
         self.accept_drops(&ctx);
         self.handle_keys(&ctx, self.active);
@@ -885,7 +892,7 @@ fn keys_help(ui: &mut Ui) {
         for (key, action) in [
             ("Click", "Select, and open one more level"),
             ("Double-click", "Zoom in, or out on the outer box"),
-            ("Right-click", "Explorer menu"),
+            ("Right-click", if cfg!(windows) { "Explorer menu" } else { "Menu" }),
             ("Backspace, mouse back", "Back"),
             ("Shift+Backspace, mouse forward", "Forward"),
             ("Ctrl+Up", "Up one level"),
@@ -931,13 +938,13 @@ fn pressed_digit(events: &[Event], plain: bool) -> Option<u8> {
     })
 }
 
-/// The part of `path` below `root`, ignoring case. `None` if it is elsewhere.
+/// The part of `path` below `root`, ignoring case where the system does. `None` if it is elsewhere.
 fn relative_to(path: &Path, root: &Path) -> Option<String> {
     let mut parts = path.components();
     for expected in root.components() {
         let part = parts.next()?;
         let (part, expected) = (part.as_os_str().to_str()?, expected.as_os_str().to_str()?);
-        if !same_name(part, expected) {
+        if part != expected && (CASE_MATTERS || !same_name(part, expected)) {
             return None;
         }
     }
@@ -946,8 +953,11 @@ fn relative_to(path: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::MAIN_SEPARATOR;
+
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn finds_folders_inside_a_scan() {
         let relative = |path: &str, root: &str| relative_to(Path::new(path), Path::new(root));
@@ -1074,7 +1084,7 @@ mod tests {
             let path = std::env::temp_dir().join(name);
             std::fs::create_dir_all(path.join("music")).unwrap();
             std::fs::write(path.join("photo.jpg"), vec![0; 50_000]).unwrap();
-            std::fs::write(path.join(r"music\song.mp3"), vec![0; 90_000]).unwrap();
+            std::fs::write(path.join("music").join("song.mp3"), vec![0; 90_000]).unwrap();
             Self(path)
         }
 
@@ -1161,6 +1171,36 @@ mod tests {
         assert_eq!((h.app.docked().len(), h.app.active), (2, 2));
         h.app.close_view(2);
         assert_eq!((h.app.docked().len(), h.app.views.len()), (1, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn menu_opens_closes_and_zooms() {
+        let dir = TempDir::new("menu");
+        let mut h = Harness::new(&["scan", &dir.path("")]);
+        h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
+        (0..60).for_each(|_| h.frame(vec![]));
+        let open = |h: &mut Harness| {
+            let index = h.text.iter().position(|text| text.contains("song.mp3")).unwrap();
+            let pos = h.places[index] + vec2(3.0, 5.0);
+            h.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let (button, modifiers) = (PointerButton::Secondary, Modifiers::NONE);
+                h.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+            }
+            (0..5).for_each(|_| h.frame(vec![]));
+            assert!(h.shows("Copy path") && h.app.menu.is_some());
+        };
+
+        open(&mut h);
+        h.key(Key::Escape, Modifiers::NONE);
+        assert!(h.app.menu.is_none());
+
+        open(&mut h);
+        let root = h.app.views[0].root;
+        h.click("Zoom here");
+        (0..5).for_each(|_| h.frame(vec![]));
+        assert_ne!(h.app.views[0].root, root);
     }
 
     #[test]
@@ -1292,7 +1332,7 @@ mod tests {
         let total = h.app.views[0].types().total(&config, "Audio/Music").unwrap();
         assert_eq!((total.files, total.bytes >= 90_000), (1, true));
 
-        let song = h.app.views[0].scan.tree().find(r"music\song.mp3");
+        let song = h.app.views[0].scan.tree().find(&format!("music{MAIN_SEPARATOR}song.mp3"));
         *h.app.views[0].selected() = song;
         (0..3).for_each(|_| h.frame(vec![]));
         assert!(h.shows("song.mp3"));

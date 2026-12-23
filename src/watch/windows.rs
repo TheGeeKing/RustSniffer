@@ -1,14 +1,11 @@
-//! Live updates through `ReadDirectoryChangesW`.
+//! Changes from `ReadDirectoryChangesW`.
 
-use std::collections::HashSet;
 use std::io;
 use std::mem::{offset_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak, mpsc};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -22,125 +19,25 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
 
-use crate::scan::{Pass, Shared};
+use super::{Changes, Signal};
+use crate::scan::Shared;
 use crate::win;
 
 /// Largest buffer that also works over a network.
 const BUFFER_BYTES: usize = 64 * 1024;
-/// Changes are grouped for this long, since one save causes several.
-const GROUP: Duration = Duration::from_millis(250);
+/// Ends the wait of a reader.
+pub struct Stop(Arc<OwnedHandle>);
 
-/// Watches a folder until dropped.
-pub struct Watcher {
-    stop: Arc<OwnedHandle>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Watcher {
-    pub(crate) fn start(shared: &Arc<Shared>) -> io::Result<Self> {
-        let dir = win::open(&shared.root, FILE_LIST_DIRECTORY, FILE_FLAG_OVERLAPPED)?;
-        let mut reader = Reader::new(dir)?;
-        let stop = Arc::new(event()?);
-        let thread = {
-            let (stop, shared) = (Arc::clone(&stop), Arc::downgrade(shared));
-            let (started, result) = mpsc::channel();
-            let thread = thread::Builder::new().name("watch".into()).spawn(move || {
-                // Windows cancels requests when the thread that made them ends,
-                // so all of them have to come from this one.
-                let request = reader.request();
-                let is_watching = request.is_ok();
-                let _ = started.send(request);
-                if is_watching {
-                    watch(reader, &stop, &shared);
-                }
-            })?;
-            // Changes are recorded from here on.
-            result.recv().map_err(io::Error::other)??;
-            thread
-        };
-        Ok(Self { stop, thread: Some(thread) })
-    }
-
-    /// False once watching ended because of an error.
-    pub fn is_running(&self) -> bool {
-        self.thread.as_ref().is_some_and(|thread| !thread.is_finished())
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
+impl Stop {
+    pub fn signal(&self) {
         // SAFETY: the event handle is open.
-        unsafe { SetEvent(self.stop.as_raw_handle()) };
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        unsafe { SetEvent(self.0.as_raw_handle()) };
     }
-}
-
-fn watch(mut reader: Reader, stop: &OwnedHandle, shared: &Weak<Shared>) {
-    let mut changed: HashSet<String> = HashSet::new();
-    let mut first_change = Instant::now();
-    // A folder may be listed just before a change and stored just after it, so
-    // changes seen during a full pass are applied once more at its end.
-    let mut replay: HashSet<String> = HashSet::new();
-
-    loop {
-        let timeout = if !changed.is_empty() {
-            Some(GROUP.saturating_sub(first_change.elapsed()))
-        } else if !replay.is_empty() {
-            Some(GROUP)
-        } else {
-            None
-        };
-        let signal = reader.wait(stop, timeout);
-        let Some(shared) = shared.upgrade() else {
-            return;
-        };
-        match signal {
-            Signal::Stop => return,
-            Signal::Changes => {
-                if changed.is_empty() {
-                    first_change = Instant::now();
-                }
-                let result = reader.collect(&mut changed).and_then(|complete| {
-                    if !complete {
-                        shared.missed_changes.store(true, Ordering::Relaxed);
-                        shared.log("Too many changes at once, some were missed".into());
-                    }
-                    reader.request()
-                });
-                if let Err(error) = result {
-                    shared.log(format!("Live updates stopped: {error}"));
-                    return;
-                }
-            }
-            Signal::Timeout => {}
-        }
-        if !changed.is_empty() && first_change.elapsed() >= GROUP {
-            let scanning = shared.is_running(Pass::Full);
-            for path in changed.drain() {
-                shared.refresh_path(&path);
-                if scanning {
-                    replay.insert(path);
-                }
-            }
-        }
-        if !replay.is_empty() && !shared.is_running(Pass::Full) {
-            for path in replay.drain() {
-                shared.refresh_path(&path);
-            }
-        }
-    }
-}
-
-enum Signal {
-    Stop,
-    Changes,
-    Timeout,
 }
 
 /// One outstanding directory change request.
-struct Reader {
+pub struct Reader {
+    stop: Arc<OwnedHandle>,
     dir: OwnedHandle,
     ready: OwnedHandle,
     // Boxed: the kernel writes to both while a request is pending.
@@ -153,16 +50,19 @@ struct Reader {
 unsafe impl Send for Reader {}
 
 impl Reader {
-    fn new(dir: OwnedHandle) -> io::Result<Self> {
+    pub fn open(shared: &Shared) -> io::Result<(Self, Stop)> {
+        let dir = win::open(&shared.root, FILE_LIST_DIRECTORY, FILE_FLAG_OVERLAPPED)?;
+        let stop = Arc::new(event()?);
         let ready = event()?;
         // SAFETY: all-zero is a valid OVERLAPPED.
         let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { zeroed() });
         overlapped.hEvent = ready.as_raw_handle();
         let buffer = vec![0u32; BUFFER_BYTES / 4].into_boxed_slice();
-        Ok(Self { dir, ready, overlapped, buffer, pending: false })
+        let end = Stop(Arc::clone(&stop));
+        Ok((Self { stop, dir, ready, overlapped, buffer, pending: false }, end))
     }
 
-    fn request(&mut self) -> io::Result<()> {
+    pub fn request(&mut self) -> io::Result<()> {
         // SAFETY: the buffer and OVERLAPPED are boxed and outlive the request,
         // because `drop` waits for it to end.
         let ok = unsafe {
@@ -189,8 +89,8 @@ impl Reader {
         Ok(())
     }
 
-    fn wait(&self, stop: &OwnedHandle, timeout: Option<Duration>) -> Signal {
-        let handles = [stop.as_raw_handle(), self.ready.as_raw_handle()];
+    pub fn wait(&self, timeout: Option<Duration>) -> Signal {
+        let handles = [self.stop.as_raw_handle(), self.ready.as_raw_handle()];
         let millis = timeout.map_or(INFINITE, |t| t.as_millis() as u32);
         // SAFETY: both handles are open.
         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, millis) } {
@@ -201,7 +101,7 @@ impl Reader {
     }
 
     /// Reads the finished request. Returns false if changes were lost.
-    fn collect(&mut self, changed: &mut HashSet<String>) -> io::Result<bool> {
+    pub fn collect(&mut self, changed: &mut Changes) -> io::Result<bool> {
         self.pending = false;
         let mut bytes = 0;
         // SAFETY: the request was made with these handles.
@@ -226,7 +126,7 @@ impl Reader {
                 let len = (*record).FileNameLength as usize / 2;
                 ((*record).NextEntryOffset as usize, std::slice::from_raw_parts(name, len))
             };
-            changed.insert(String::from_utf16_lossy(name));
+            changed.insert(String::from_utf16_lossy(name), false);
             if next == 0 {
                 return Ok(true);
             }

@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align, Color32, Key, Layout, Pos2, ProgressBar, RichText, TextEdit, Ui, Vec2,
 };
 use rustsniffer::config::{Config, Panes, Style, ViewKind};
+#[cfg(windows)]
 use rustsniffer::elevated;
 use rustsniffer::filter::{Filter, Filtered, TAG_NAMES};
 use rustsniffer::format::{bytes, count};
@@ -61,13 +62,14 @@ pub struct View {
     pub touched: bool,
     last_pointer: Instant,
     was_scanning: bool,
+    #[cfg(windows)]
     is_admin: bool,
 }
 
 /// Where a window of a single view opens.
 #[derive(Clone, Copy, Default)]
 pub struct OwnWindow {
-    /// Position on the screen, or `None` to let Windows choose.
+    /// Position on the screen, or `None` to let the system choose.
     pub position: Option<Pos2>,
     /// Size of the contents, or `None` for the usual one.
     pub size: Option<Vec2>,
@@ -110,6 +112,7 @@ impl View {
             touched: false,
             last_pointer: Instant::now(),
             was_scanning: true,
+            #[cfg(windows)]
             is_admin: elevated::is_admin(),
         }
     }
@@ -638,6 +641,7 @@ impl View {
         }
     }
 
+    #[cfg(windows)]
     fn closed_folders_button(&self, ui: &mut Ui) {
         if self.scan.is_running(Pass::Closed) {
             ui.spinner();
@@ -689,7 +693,8 @@ impl View {
                 if unreadable > 0 {
                     ui.separator();
                     ui.label(format!("{} folders not readable", count(unreadable)))
-                        .on_hover_text("Windows keeps them closed. The log has the list.");
+                        .on_hover_text(CLOSED_HINT);
+                    #[cfg(windows)]
                     self.closed_folders_button(ui);
                 }
                 ui.separator();
@@ -706,7 +711,14 @@ impl View {
     }
 }
 
+const CLOSED_HINT: &str = if cfg!(windows) {
+    "Windows keeps them closed. The log has the list."
+} else {
+    "This user has no right to list them. The log has the list."
+};
+
 /// The shield that Windows shows on everything that asks for administrator rights.
+#[cfg(windows)]
 const SHIELD: &str = "🛡";
 
 pub fn filter_help(ui: &mut Ui) {

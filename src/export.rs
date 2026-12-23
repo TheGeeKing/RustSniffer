@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::path::MAIN_SEPARATOR;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -314,11 +315,12 @@ struct Context<'a> {
     global: Counters,
     local: Counters,
     now: u32,
+    separator: char,
 }
 
 impl Context<'_> {
     fn path(&self) -> String {
-        join(self.parent, &self.item.name)
+        join(self.parent, &self.item.name, self.separator)
     }
 
     fn tag(&self, tag: usize, out: &mut String) {
@@ -450,6 +452,8 @@ impl Selection<'_> {
 
 struct Writer<'a, W> {
     selection: &'a Selection<'a>,
+    /// Between the names in a path.
+    separator: char,
     filtered: Option<Filtered>,
     template: &'a Template,
     detail: Script,
@@ -482,13 +486,15 @@ pub fn write(
         limit,
         progress,
         now: format::now(),
+        separator: MAIN_SEPARATOR,
     };
     let (root, parent) = {
         let tree = selection.scan.tree();
+        writer.separator = tree.separator();
         let root = writer.item(&tree, selection.root);
         if selection.root == ROOT {
             // Split a scanned path such as C:\Users into folder and name.
-            let (parent, name) = split_root(&root.name);
+            let (parent, name) = split_root(&root.name, tree.separator());
             (Item { name, ..root }, parent)
         } else {
             let parent = tree.node(selection.root).parent().unwrap_or(ROOT);
@@ -557,6 +563,7 @@ impl<W: Write> Writer<'_, W> {
     ) -> io::Result<()> {
         let context = Context {
             item,
+            separator: self.separator,
             parent,
             nesting,
             contains_files: children.iter().any(|c| !c.node.is_dir()),
@@ -587,7 +594,7 @@ impl<W: Write> Writer<'_, W> {
         self.global.folders += 1;
 
         // An explicit stack, since folders can be nested very deeply.
-        let path = join(&root_parent, &root.name);
+        let path = join(&root_parent, &root.name, self.separator);
         let mut stack =
             vec![Level { path, items: children.into_iter(), local: Counters::default() }];
         while let Some(level) = stack.last_mut() {
@@ -609,7 +616,7 @@ impl<W: Write> Writer<'_, W> {
             self.global.files += !is_dir as u64;
             self.progress.elements.store(self.global.elements, Ordering::Relaxed);
             if is_dir {
-                let path = join(&parent, &item.name);
+                let path = join(&parent, &item.name, self.separator);
                 stack.push(Level { path, items: children.into_iter(), local: Counters::default() });
             }
         }
@@ -619,20 +626,21 @@ impl<W: Write> Writer<'_, W> {
     }
 }
 
-fn join(parent: &str, name: &str) -> String {
+fn join(parent: &str, name: &str, separator: char) -> String {
     match parent {
         "" => name.to_owned(),
-        parent if parent.ends_with('\\') => format!("{parent}{name}"),
-        parent => format!("{parent}\\{name}"),
+        parent if parent.ends_with(separator) => format!("{parent}{name}"),
+        parent => format!("{parent}{separator}{name}"),
     }
 }
 
-fn split_root(path: &str) -> (String, String) {
-    match path.rsplit_once('\\') {
+fn split_root(path: &str, separator: char) -> (String, String) {
+    match path.rsplit_once(separator) {
         Some((parent, name)) if !name.is_empty() => {
-            // Keep the backslash of a drive root.
-            let parent = if parent.ends_with(':') { format!("{parent}\\") } else { parent.into() };
-            (parent, name.into())
+            // Keep the separator of a drive root.
+            let is_drive = parent.is_empty() || parent.ends_with(':');
+            let end = if is_drive { &path[..=parent.len()] } else { parent };
+            (end.into(), name.into())
         }
         _ => (String::new(), path.into()),
     }
