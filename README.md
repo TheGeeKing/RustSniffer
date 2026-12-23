@@ -96,6 +96,14 @@ See the [roadmap](ROADMAP.md) for what comes next.
 cargo run --release --bin scan -- C:\ [threads]
 ```
 
+## Screenshots
+
+```powershell
+pwsh scripts/screenshots.ps1
+```
+
+Takes pictures of every layout into `docs`. They show a made-up drive from `examples/mock.rs`, never real files.
+
 ## Credits
 
 Toolbar icons: [Phosphor Icons](https://phosphoricons.com) (MIT), through `egui-phosphor`.
