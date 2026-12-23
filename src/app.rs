@@ -393,7 +393,12 @@ impl App {
             });
             match action.inner {
                 Some(Action::Zoom(node)) => {
-                    view.zoom_to(node);
+                    // The box around everything leads back out.
+                    if node == view.root {
+                        view.go_up();
+                    } else {
+                        view.zoom_to(node);
+                    }
                     ui.ctx().request_repaint();
                 }
                 Some(Action::Menu(node)) => opened = Some((view.id, node)),
@@ -683,7 +688,7 @@ fn keys_help(ui: &mut Ui) {
     egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
         for (key, action) in [
             ("Click", "Select, and open one more level"),
-            ("Double-click", "Zoom in"),
+            ("Double-click", "Zoom in, or out on the outer box"),
             ("Right-click", "Explorer menu"),
             ("Backspace, mouse back", "Back"),
             ("Shift+Backspace, mouse forward", "Forward"),
@@ -910,6 +915,33 @@ mod tests {
         assert_eq!(h.app.views[0].detail, detail - 1);
         h.key(Key::W, Modifiers::COMMAND);
         assert_eq!(h.app.views.len(), 1);
+    }
+
+    #[test]
+    fn double_click_on_the_outer_box_zooms_out() {
+        let dir = TempDir::new("zoom-out");
+        let mut h = Harness::new(&["scan", &dir.path("")]);
+        h.wait(|app| app.views.iter().any(|view| !view.scan.is_running(Pass::Full)));
+        let top = h.app.views[0].root;
+        let music = h.app.views[0].scan.tree().find("music").unwrap();
+        h.app.views[0].zoom_to(music);
+        (0..60).for_each(|_| h.frame(vec![]));
+
+        // Just above the status bar, on the border of the outer box.
+        let pos = (900..1000)
+            .rev()
+            .map(|y| pos2(700.0, y as f32))
+            .find(|&pos| {
+                h.frame(vec![Event::PointerMoved(pos)]);
+                h.app.views[0].hovered() == Some(music)
+            })
+            .unwrap();
+        let button = PointerButton::Primary;
+        let modifiers = Modifiers::NONE;
+        for pressed in [true, false, true, false] {
+            h.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+        assert_eq!(h.app.views[0].root, top);
     }
 
     #[test]

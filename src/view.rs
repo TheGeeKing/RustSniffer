@@ -177,6 +177,11 @@ impl View {
         }
     }
 
+    #[cfg(test)]
+    pub fn hovered(&self) -> Option<NodeId> {
+        self.map.hovered
+    }
+
     pub fn clear_tags(&mut self) {
         self.scan.tree().clear_tags(self.root);
     }

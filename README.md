@@ -23,7 +23,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 | Input | Action |
 | --- | --- |
 | Click | Select, and open one more level |
-| Double-click | Zoom in |
+| Double-click | Zoom in. On the outer box: up one level |
 | Right-click | Explorer menu |
 | Backspace, Shift+Backspace, mouse side buttons | Back and forward |
 | Ctrl+Up, Ctrl+Home | Up one level, home |
