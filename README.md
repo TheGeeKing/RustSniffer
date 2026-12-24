@@ -146,16 +146,16 @@ See the [roadmap](ROADMAP.md) for what comes next.
 
 RustSniffer starts from a high base because it draws on the graphics card with Vulkan. An empty window takes about 130 MB, nearly all of it for Vulkan and the graphics drivers, so this depends on the graphics card. It grows slowly from there: between the two larger sets, each file or folder added about 70 bytes, against about 190 in WinDirStat.
 
-Median of three runs (one for SpaceSniffer on the largest set) on Windows 10 with a Ryzen 7 5800X and SSDs, with the files already in the disk cache and other programs running. Memory is private memory. All programs ran without administrator rights.
+Median of three runs (for SpaceSniffer on the largest set, the faster of two: the other took 761 s) on Windows 10 with a Ryzen 7 5800X and SSDs, with the files already in the disk cache and other programs running. Memory is private memory. All programs ran without administrator rights.
 
 As administrator, RustSniffer and WinDirStat read the file table of an NTFS drive instead of its folders. SpaceSniffer has no such mode. For the 1.3 million files and folders:
 
 | | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 |
 | --- | ---: | ---: | ---: |
-| Time until done | 2.5 s | **2.4 s** | 3.8 s |
-| Processor time | **2.4 s** | **2.4 s** | 6.3 s |
-| Memory after the scan | **241 MB** | 275 MB | 307 MB |
-| Peak memory | **395 MB** | 414 MB | 509 MB |
+| Time until done | 2.6 s | **2.2 s** | 3.2 s |
+| Processor time | 2.4 s | **2.1 s** | 4.8 s |
+| Memory after the scan | **244 MB** | 268 MB | 308 MB |
+| Peak memory | **324 MB** | 332 MB | 508 MB |
 
 Going through the folders takes RustSniffer 17 s of processor time for the same drive, spread over many threads. That is about as fast while they are in the disk cache, as they were here. The file table always comes from the disk. Some systems refuse to give it, even to an administrator. Both programs then read the folders.
 
