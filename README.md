@@ -128,6 +128,34 @@ See the [roadmap](ROADMAP.md) for what comes next.
 
 ## Benchmark
 
+| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 | SpaceSniffer 2.2.0.27 |
+| --- | ---: | ---: | ---: | ---: |
+| **193,000 files and folders** | | | | |
+| Scan time | 0.67 s | **0.66 s** | 1.6 s | 6.1 s |
+| Memory after the scan | 186 MB | 181 MB | **49 MB** | 170 MB |
+| Peak memory | 208 MB | 185 MB | **55 MB** | 173 MB |
+| **1.3 million files and folders** | | | | |
+| Scan time | **2.5 s** | 2.6 s | 6.5 s | 46 s |
+| Memory after the scan | 264 MB | 260 MB | **259 MB** | 679 MB |
+| Peak memory | 294 MB | **285 MB** | 301 MB | 682 MB |
+| **6.8 million files and folders** | | | | |
+| Scan time | 21 s | **16 s** | 54 s | 472 s |
+| Memory after the scan | 638 MB | **634 MB** | 1,233 MB | 3,106 MB |
+| Peak memory | 728 MB | **722 MB** | 1,345 MB | 3,109 MB |
+
+RustSniffer starts from a high base because it draws on the graphics card with Vulkan. An empty window takes about 130 MB, nearly all of it for Vulkan and the graphics drivers, so this depends on the graphics card. It grows slowly from there: between the two larger sets, each file or folder added about 70 bytes, against about 190 in WinDirStat.
+
+Median of three runs (one for SpaceSniffer on the largest set) on Windows 10 with a Ryzen 7 5800X and SSDs, with the files already in the disk cache and other programs running. Memory is private memory. All programs ran without administrator rights. With them, WinDirStat can read the file table of an NTFS drive directly: it was then done with the 1.3 million files and folders in 5.0 s instead of 7.2 s, with a peak of 508 MB.
+
+To measure again, with your own copies of the other programs:
+
+```powershell
+cargo build --release
+pwsh scripts/compare.ps1 C:\Windows -WinDirStat path\WinDirStat.exe -SpaceSniffer path\SpaceSniffer.exe
+```
+
+To time only the scan, without a window:
+
 ```powershell
 cargo run --release --bin scan -- C:\ [threads]
 ```
