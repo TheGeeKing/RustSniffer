@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/TheGeeKing/RustSniffer/compare/v1.1.0...v1.2.0) (2026-12-24)
+
+
+### Features
+
+* **scan:** read the NTFS file table as administrator ([#5](https://github.com/TheGeeKing/RustSniffer/issues/5)) ([6f760ac](https://github.com/TheGeeKing/RustSniffer/commit/6f760acf063fed6668561107e64247067341cbb1))
+
 ## [1.1.0](https://github.com/TheGeeKing/RustSniffer/compare/v1.0.0...v1.1.0) (2026-12-24)
 
 
