@@ -40,6 +40,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 - Shows free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views at once, as tabs, side by side or in their own windows. Views on the same drive share one scan.
 - Right-click any element for its Explorer context menu. On Linux and macOS, the menu can open it, show it in the file manager or move it to the trash.
+- As administrator, reads the file table of whole NTFS drives, which takes far less work than going through all folders (Windows)
 - Folders that need administrator rights can be added afterwards, without a new scan (Windows)
 - Saves snapshots of a scan to open later, and opens lists written by `du -a`
 - Text reports with editable templates and a preview
@@ -145,7 +146,18 @@ See the [roadmap](ROADMAP.md) for what comes next.
 
 RustSniffer starts from a high base because it draws on the graphics card with Vulkan. An empty window takes about 130 MB, nearly all of it for Vulkan and the graphics drivers, so this depends on the graphics card. It grows slowly from there: between the two larger sets, each file or folder added about 70 bytes, against about 190 in WinDirStat.
 
-Median of three runs (one for SpaceSniffer on the largest set) on Windows 10 with a Ryzen 7 5800X and SSDs, with the files already in the disk cache and other programs running. Memory is private memory. All programs ran without administrator rights. With them, WinDirStat can read the file table of an NTFS drive directly: it was then done with the 1.3 million files and folders in 5.0 s instead of 7.2 s, with a peak of 508 MB.
+Median of three runs (one for SpaceSniffer on the largest set) on Windows 10 with a Ryzen 7 5800X and SSDs, with the files already in the disk cache and other programs running. Memory is private memory. All programs ran without administrator rights.
+
+As administrator, RustSniffer and WinDirStat read the file table of an NTFS drive instead of its folders. SpaceSniffer has no such mode. For the 1.3 million files and folders:
+
+| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 |
+| --- | ---: | ---: | ---: |
+| Time until done | 2.5 s | **2.4 s** | 3.8 s |
+| Processor time | **2.4 s** | **2.4 s** | 6.3 s |
+| Memory after the scan | **241 MB** | 275 MB | 307 MB |
+| Peak memory | **395 MB** | 414 MB | 509 MB |
+
+Going through the folders takes RustSniffer 17 s of processor time for the same drive, spread over many threads. That is about as fast while they are in the disk cache, as they were here. The file table always comes from the disk. Some systems refuse to give it, even to an administrator. Both programs then read the folders.
 
 To measure again, with your own copies of the other programs:
 
