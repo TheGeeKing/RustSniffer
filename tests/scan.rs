@@ -411,3 +411,141 @@ fn closed_folders_are_counted() {
     assert_eq!(scan.unreadable(), expected);
     assert!(!scan.can_read_closed());
 }
+
+#[cfg(windows)]
+fn test_drive() -> PathBuf {
+    PathBuf::from(format!("{}\\", option_env!("TEST_DRIVE").unwrap_or("C:")))
+}
+
+#[cfg(windows)]
+fn new_dir_on(drive: &Path) -> TempDir {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let i = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = drive.join(format!("rustsniffer-{}-{i}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    TempDir(path)
+}
+
+/// Run like the test below.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs administrator rights and scans a whole drive"]
+fn changes_while_the_file_table_is_read_are_kept() {
+    let drive = test_drive();
+    let dir = new_dir_on(&drive);
+    for i in 0..200 {
+        fs::write(dir.0.join(format!("grows-{i}")), b"small").unwrap();
+        fs::write(dir.0.join(format!("goes-{i}")), b"small").unwrap();
+    }
+    let scan = Scan::start(&drive, Options::default()).unwrap();
+    // Spread over the whole scan, whatever it is doing.
+    let mut during = 0;
+    for i in 0..200 {
+        fs::write(dir.0.join(format!("grows-{i}")), vec![1; 100_000]).unwrap();
+        fs::remove_file(dir.0.join(format!("goes-{i}"))).unwrap();
+        fs::create_dir(dir.0.join(format!("folder-{i}"))).unwrap();
+        fs::write(dir.0.join(format!("folder-{i}/inside")), vec![1; 1000]).unwrap();
+        during += scan.is_running(Pass::Full) as u32;
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    println!("{during} of 200 changes during the scan");
+    scan.wait();
+    assert!(scan.is_from_table() && during > 20);
+    let own = dir.0.strip_prefix(&drive).unwrap().to_str().unwrap();
+    eventually("all changes to show up", || {
+        let tree = scan.tree();
+        let folder = tree.node(tree.find(own).unwrap());
+        (folder.files, folder.size(SizeMode::Logical)) == (400, 200 * 101_000)
+    });
+}
+
+/// Compares both ways to scan a drive, which can change meanwhile. Run it as
+/// administrator with `cargo test --release --test scan -- --ignored --nocapture`.
+/// For another drive than C:, set `TEST_DRIVE` while building, for example to `D:`.
+#[cfg(windows)]
+#[test]
+#[ignore = "needs administrator rights and scans a whole drive twice"]
+fn the_file_table_matches_the_folders() {
+    use std::collections::HashMap;
+
+    let drive = test_drive();
+    // Written just before, so it may not be in the table on disk yet.
+    let dir = new_dir_on(&drive);
+    fs::write(dir.0.join("new.bin"), vec![1; 12_345]).unwrap();
+    fs::write(dir.0.join("small.bin"), b"small").unwrap();
+    fs::hard_link(dir.0.join("new.bin"), dir.0.join("link.bin")).unwrap();
+    rustsniffer::win::enable_backup_privilege();
+    let read = |file_table| {
+        let options = Options { watch: false, file_table, ..Default::default() };
+        let scan = Scan::start(&drive, options).unwrap();
+        scan.wait();
+        assert_eq!(scan.is_from_table(), file_table);
+        println!("table {file_table}: {:?}, {} unreadable", scan.elapsed(), scan.unreadable());
+        scan
+    };
+    let (table, folders) = (read(true), read(false));
+    let (table, folders) = (table.tree(), folders.tree());
+    let own = dir.0.strip_prefix(&drive).unwrap().to_str().unwrap();
+    let size = |name: &str| {
+        let id = table.find(&format!("{own}\\{name}")).expect(name);
+        table.node(id).size(SizeMode::Logical)
+    };
+    assert_eq!(size("small.bin"), 5);
+    assert_eq!(size("new.bin") + size("link.bin"), 12_345, "a hard link counts once");
+
+    // Walks both at once, by name.
+    let mut counts: HashMap<&str, (usize, Vec<String>)> = HashMap::new();
+    let mut note = |what, id, tree: &Tree, more: String| {
+        let (count, examples) = counts.entry(what).or_default();
+        *count += 1;
+        if examples.len() < 6 {
+            examples.push(format!("{} {more}", tree.path(id)));
+        }
+    };
+    let (mut same, mut left) = (0, vec![(ROOT, ROOT)]);
+    while let Some((a, b)) = left.pop() {
+        if folders.node(b).flags & flags::UNREADABLE != 0 {
+            note("closed", b, &folders, String::new());
+            continue;
+        }
+        let mut others: HashMap<&str, NodeId> =
+            folders.children(b).map(|id| (folders.name(id), id)).collect();
+        for a in table.children(a) {
+            let Some(b) = others.remove(table.name(a)) else {
+                note("only in table", a, &table, String::new());
+                continue;
+            };
+            let (x, y) = (table.node(a), folders.node(b));
+            let kind = flags::DIR | flags::LINK;
+            if x.flags & kind != y.flags & kind {
+                note("kind", a, &table, format!("{} {}", x.flags, y.flags));
+            } else if x.is_dir() {
+                left.push((a, b));
+            } else if (x.flags | y.flags) & flags::HARD_LINK_DUPLICATE != 0 {
+                // Either name can be the one that counts.
+                same += 1;
+            } else {
+                let sizes = |node: rustsniffer::tree::Node| {
+                    (node.size(SizeMode::Logical), node.size(SizeMode::OnDisk))
+                };
+                if sizes(x) != sizes(y) {
+                    note("size", a, &table, format!("{:?} {:?}", sizes(x), sizes(y)));
+                } else if x.attributes != y.attributes {
+                    note("attributes", a, &table, format!("{:x} {:x}", x.attributes, y.attributes));
+                } else if (x.created, x.modified) != (y.created, y.modified) {
+                    note("dates", a, &table, String::new());
+                } else {
+                    same += 1;
+                }
+            }
+        }
+        others.into_values().for_each(|id| note("only in folders", id, &folders, String::new()));
+    }
+    println!("{same} files are the same");
+    let mut different = 0;
+    for (what, (count, examples)) in counts {
+        println!("{what}: {count}\n    {}", examples.join("\n    "));
+        different += if what == "closed" { 0 } else { count };
+    }
+    assert!(different * 100 < same, "{different} differences");
+}

@@ -190,9 +190,9 @@ impl App {
 
     fn open(&mut self, ctx: &Context, request: Request) {
         let options = Options {
-            threads: None,
             streams: self.config.scan_streams,
             watch: self.config.live_updates,
+            ..Default::default()
         };
         let task = match &request.source {
             Source::Folder(path) => {

@@ -15,6 +15,38 @@ A fast disk space visualizer for Windows, Linux and macOS, written in Rust. It s
 
 </details>
 
+## Benchmark
+
+Without administrator rights, RustSniffer scanned at least twice as fast as WinDirStat and nine times as fast as SpaceSniffer:
+
+| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 | SpaceSniffer 2.2.0.27 |
+| --- | ---: | ---: | ---: | ---: |
+| **193,000 files and folders** | | | | |
+| Scan time | 0.67 s | **0.66 s** | 1.6 s | 6.1 s |
+| Memory after the scan | 186 MB | 181 MB | **49 MB** | 170 MB |
+| Peak memory | 208 MB | 185 MB | **55 MB** | 173 MB |
+| **1.3 million files and folders** | | | | |
+| Scan time | **2.5 s** | 2.6 s | 6.5 s | 46 s |
+| Memory after the scan | 264 MB | 260 MB | **259 MB** | 679 MB |
+| Peak memory | 294 MB | **285 MB** | 301 MB | 682 MB |
+| **6.8 million files and folders** | | | | |
+| Scan time | 21 s | **16 s** | 54 s | 472 s |
+| Memory after the scan | 638 MB | **634 MB** | 1,233 MB | 3,106 MB |
+| Peak memory | 728 MB | **722 MB** | 1,345 MB | 3,109 MB |
+
+An empty window already takes about 130 MB, because RustSniffer draws on the graphics card with Vulkan. After that, it needs less than half the memory per file that WinDirStat does.
+
+As administrator, RustSniffer and WinDirStat can read the file table of an NTFS drive instead of going through its folders. SpaceSniffer cannot. For the same 1.3 million files and folders:
+
+| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 |
+| --- | ---: | ---: | ---: |
+| Time until done | 2.6 s | **2.2 s** | 3.2 s |
+| Processor time | 2.4 s | **2.1 s** | 4.8 s |
+| Memory after the scan | **244 MB** | 268 MB | 308 MB |
+| Peak memory | **324 MB** | 332 MB | 508 MB |
+
+See [how this was measured](docs/technical.md#benchmark), and how to repeat it on your own computer.
+
 ## Install
 
 Download the file for your system from the [releases](../../releases) and unpack it.
@@ -40,6 +72,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 - Shows free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views at once, as tabs, side by side or in their own windows. Views on the same drive share one scan.
 - Right-click any element for its Explorer context menu. On Linux and macOS, the menu can open it, show it in the file manager or move it to the trash.
+- When run as administrator, scans whole NTFS drives through their file table, which takes far less processor time than going through all folders (Windows)
 - Folders that need administrator rights can be added afterwards, without a new scan (Windows)
 - Saves snapshots of a scan to open later, and opens lists written by `du -a`
 - Text reports with editable templates and a preview
@@ -70,7 +103,7 @@ You can also drop folders and snapshots on the window.
 
 ## Filters
 
-Separate parts with `;`. A leading `|` excludes. Names, types and tags are alternatives to each other, and all other parts must hold too.
+Separate parts with `;`. A leading `|` excludes. Matching any one of the names, types and tags is enough. All other parts must match too.
 
 | Filter | Shows |
 | --- | --- |
@@ -103,21 +136,9 @@ Settings are stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows,
 
 ## Updates
 
-The downloads from the releases page keep themselves up to date. At each start, they ask GitHub for the latest version, and nothing else is sent. A newer one is downloaded in the background, checked against the signature of the release, and installed when you close the program. **Help > Updates** shows where this stands and can restart right away.
+The downloads from the releases page keep themselves up to date. At each start, they ask GitHub for the latest version, and nothing else is sent. A newer one is downloaded in the background, checked against the signature of the release, and installed when you close the program. **Help > Updates** shows the progress and can restart the program right away.
 
 Under **File > Settings > Behavior**, you can choose to be asked first, or turn the check off. It is also skipped for command lines with `autoclose`, and in programs built from source. If the program is in a folder that you cannot write to, it only tells you about new versions.
-
-## How sizes are counted
-
-- **On disk** is the allocated space, so compressed, sparse and cloud-only files count for what they really use. **Logical** is the file length.
-- On NTFS, a file with several hard links counts once, under whichever link is read first. If that link is deleted while the scan is open, the others count as zero until the next scan.
-- Junctions and symbolic links are listed but not followed. Neither are other drives mounted inside the scanned folder.
-- On Linux and macOS, folders you have no right to read count as zero. Run the program as root to include them.
-- On Windows, they count as zero until you choose **Read as administrator** in the status bar. This adds them to the open scan through a helper process, which Windows asks you to allow and which exits when it is done. A new scan keeps their last known sizes. Their alternate data streams are not listed, and changes inside them do not show up live.
-
-## Live updates on Linux
-
-On Linux, every folder has to be watched separately, up to a system limit. If the log says the limit was reached, raise `fs.inotify.max_user_watches` with `sysctl`.
 
 ## Differences from SpaceSniffer
 
@@ -126,23 +147,9 @@ On Linux, every folder has to be watched separately, up to a system limit. If th
 
 See the [roadmap](ROADMAP.md) for what comes next.
 
-## Benchmark
+## Technical notes
 
-```powershell
-cargo run --release --bin scan -- C:\ [threads]
-```
-
-## Screenshots
-
-```powershell
-pwsh scripts/screenshots.ps1
-```
-
-This retakes the pictures above and saves them in `docs`. They show a made-up drive from `examples/mock.rs`, never real files.
-
-## Releases
-
-[release-please](https://github.com/googleapis/release-please) keeps a pull request open with the next version and its changelog, from the [Conventional Commits](https://www.conventionalcommits.org) on `main`. Merging it builds the program for all three systems and publishes the release. If a build fails, run the Release workflow by hand with the tag of the draft. Installed copies find their update by the names of the attached files, and only accept it if `SHA256SUMS` is signed with the key in the `UPDATE_KEY` secret. The release workflow explains how to set it up. Without that key, installed copies can no longer be updated, so keep a copy of it.
+[docs/technical.md](docs/technical.md) explains [how sizes are counted](docs/technical.md#how-sizes-are-counted), including folders you have no right to read, and what to do when [live updates on Linux](docs/technical.md#live-updates-on-linux) reach the system limit. It also covers taking the screenshots and publishing releases.
 
 ## Credits
 
