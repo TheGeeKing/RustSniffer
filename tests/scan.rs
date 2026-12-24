@@ -228,7 +228,7 @@ fn set_closed(folder: &Path, closed: bool) {
 #[cfg(windows)]
 fn launch_helper(pipe: &str) -> std::io::Result<OwnedHandle> {
     let program = env!("CARGO_BIN_EXE_rustsniffer");
-    Ok(Command::new(program).args([elevated::COMMAND, pipe]).spawn()?.into())
+    Ok(Command::new(program).args([elevated::COMMAND, pipe, elevated::VERSION]).spawn()?.into())
 }
 
 #[cfg(windows)]

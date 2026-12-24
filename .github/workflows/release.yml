@@ -11,6 +11,12 @@ name: Release
 # - Optional: a RELEASE_PLEASE_TOKEN secret, a fine-grained token with read and
 #   write access to Contents and Pull requests. Pull requests opened with the
 #   default GITHUB_TOKEN do not run CI, those opened with this one do.
+# - An UPDATE_KEY secret: the private key that signs the releases. Installed
+#   programs only update to releases signed with it, so keep a copy elsewhere.
+#   To make a new one, with the public key that goes into the program:
+#     openssl genpkey -algorithm ed25519 -out update-key.pem
+#     openssl pkey -in update-key.pem -pubout -outform DER -out packaging/update-key.der
+#     gh secret set UPDATE_KEY < update-key.pem
 on:
   push:
     branches: [main]
@@ -77,6 +83,9 @@ jobs:
       TAG: ${{ inputs.tag || needs.release-please.outputs.tag_name }}
       TARGETS: ${{ matrix.targets }}
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # Lets the program update itself with the files of later releases. These
+      # names must stay as they are, or older versions no longer find them.
+      RUSTSNIFFER_PLATFORM: ${{ matrix.platform }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     defaults:
       run:
@@ -141,10 +150,27 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
+      - name: Sign
+        env:
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          key="$RUNNER_TEMP/update-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$UPDATE_KEY" > "$key")
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          openssl pkeyutl -sign -rawin -inkey "$key" -in SHA256SUMS -out SHA256SUMS.sig
+          # With another key, no installed program would accept the release.
+          openssl pkeyutl -verify -rawin -pubin -keyform DER \
+            -inkey ../packaging/update-key.der -in SHA256SUMS -sigfile SHA256SUMS.sig
       - name: Attach the files and publish
         run: |
           # People may already have the files of a published release.
@@ -153,7 +179,6 @@ jobs:
             exit 1
           fi
           cd dist
-          sha256sum -- * > SHA256SUMS
           gh release upload "$TAG" --clobber -- *
           # "legacy" picks the latest release by version and date, so finishing
           # an old draft does not take that place from a newer one.

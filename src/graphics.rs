@@ -219,6 +219,11 @@ impl eframe::App for Window {
         if !self.loss.happened() {
             self.closed.set(true);
         }
+        if let Some(app) = &mut *self.app.borrow_mut()
+            && self.closed.get()
+        {
+            app.close();
+        }
     }
 
     fn output_hook(&mut self, _: &Context, output: &mut FullOutput) {

@@ -16,6 +16,7 @@ pub mod tree;
 pub mod treemap;
 #[cfg(unix)]
 pub mod unix;
+pub mod update;
 pub mod watch;
 #[cfg(windows)]
 pub mod win;

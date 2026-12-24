@@ -39,8 +39,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::win::{self, DirBuffer, FileInfo};
 
-/// First argument of the helper process. The second is the name of the pipe.
+/// First argument of the helper process. Then follow the name of the pipe and
+/// the version of the program.
 pub const COMMAND: &str = "read-closed-folders";
+/// The helper is started from a file that an update may have replaced since.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PIPE_PREFIX: &str = r"\\.\pipe\RustSniffer-";
 /// Longest path that Windows supports, with some room for the prefix.
 const MAX_PATH: usize = 33_000;
@@ -95,8 +98,11 @@ impl Helper {
 }
 
 /// Main function of the helper process.
-pub fn serve(pipe: &str) -> io::Result<()> {
-    if !pipe.starts_with(PIPE_PREFIX) {
+pub fn serve(arguments: &[String]) -> io::Result<()> {
+    let [pipe, version] = arguments else {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    };
+    if version != VERSION || !pipe.starts_with(PIPE_PREFIX) {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     // The other end must not be able to act with the rights of this process.
@@ -253,7 +259,7 @@ fn connect(pipe: &OwnedHandle, process: &OwnedHandle) -> io::Result<()> {
 /// Starts this program as administrator. Windows asks the user first.
 pub fn launch_as_admin(pipe: &str) -> io::Result<OwnedHandle> {
     let program = wide(&std::env::current_exe()?.to_string_lossy());
-    let (verb, parameters) = (wide("runas"), wide(&format!("{COMMAND} {pipe}")));
+    let (verb, parameters) = (wide("runas"), wide(&format!("{COMMAND} {pipe} {VERSION}")));
     // SAFETY: all strings are NUL-terminated and outlive the call, and the
     // process handle is owned from here on. COM is only left if it was entered.
     unsafe {
@@ -331,6 +337,7 @@ mod tests {
 
     #[test]
     fn helper_opens_nothing_but_its_pipe() {
+        let serve = |pipe: &str| serve(&[pipe.into(), VERSION.into()]);
         assert!(serve(r"C:\Windows\win.ini").is_err());
         assert!(serve(r"\\.\pipe\other").is_err());
     }
