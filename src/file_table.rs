@@ -6,6 +6,7 @@
 //! changed since Windows XP. Anything unexpected is an error, after which the
 //! caller lists the folders instead.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::mem::zeroed;
@@ -21,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
 
-use crate::win::{self, FileInfo};
+use crate::win::{self, FileInfo, NAME_SURROGATE};
 
 /// Position of the root folder in the table.
 pub const ROOT: u32 = 5;
@@ -51,22 +52,24 @@ const END: u32 = u32::MAX;
 const DIRECTORY: u16 = 0x10;
 const NORMAL: u16 = 0x80;
 
-/// What the table says about one file, apart from its names.
+/// What the table says about one file, apart from its names. Kept small, since all
+/// of them are in memory at once, next to the tree.
 #[derive(Clone, Copy)]
 struct Record {
-    logical: u64,
-    on_disk: u64,
+    /// Size of a file, unless `is_big` is set. For a folder, the first name in it.
+    logical: u32,
+    on_disk: u32,
     created: u32,
     modified: u32,
     accessed: u32,
-    reparse_tag: u32,
-    /// First name in this folder, as a position in `names`.
-    first_child: u32,
     attributes: u16,
     /// Changes when the record gets a new file.
     sequence: u16,
     in_use: bool,
     is_dir: bool,
+    is_link: bool,
+    /// The sizes are in `FileTable::big`.
+    is_big: bool,
 }
 
 const UNUSED: Record = Record {
@@ -75,12 +78,12 @@ const UNUSED: Record = Record {
     created: 0,
     modified: 0,
     accessed: 0,
-    reparse_tag: 0,
-    first_child: NONE,
     attributes: 0,
     sequence: 0,
     in_use: false,
     is_dir: false,
+    is_link: false,
+    is_big: false,
 };
 
 /// One name of a file. Hard links have several.
@@ -93,10 +96,11 @@ struct Name {
     len: u16,
 }
 
-/// What does not fit in the main record of a file is in others.
+/// What does not fit in a `Record`, or was in another record of the table than the
+/// main one of the file.
 enum Extra {
     Size { logical: u64, on_disk: u64 },
-    Reparse(u32),
+    Link,
 }
 
 /// What one thread found in one part of the table.
@@ -107,11 +111,33 @@ struct Part {
     extras: Vec<(u32, Extra)>,
 }
 
+/// Names from all parts, numbered one after the other. They stay where they were
+/// read, because a copy would need twice the memory for a moment.
+struct Names {
+    /// Number of the first name of each part.
+    starts: Vec<u32>,
+    parts: Vec<PartNames>,
+}
+
+struct PartNames {
+    text: String,
+    names: Vec<Name>,
+    /// Names in a folder that did not give its contents yet.
+    left: u32,
+}
+
+impl Names {
+    fn part(&self, i: u32) -> usize {
+        self.starts.partition_point(|&start| start <= i) - 1
+    }
+}
+
 /// All files of a volume.
 pub struct FileTable {
     records: Vec<Record>,
-    names: Vec<Name>,
-    text: String,
+    /// Sizes of the few files that need more than 32 bits.
+    big: HashMap<u32, (u64, u64)>,
+    names: Names,
 }
 
 impl FileTable {
@@ -160,80 +186,119 @@ impl FileTable {
 
     /// Puts the parts together, and lists each name in its folder.
     fn join(mut records: Vec<Record>, parts: Vec<Part>) -> io::Result<Self> {
-        let mut names = Vec::with_capacity(parts.iter().map(|part| part.names.len()).sum());
-        let mut text = String::with_capacity(parts.iter().map(|part| part.text.len()).sum());
-        if u32::try_from(text.capacity()).is_err() || u32::try_from(names.capacity()).is_err() {
-            return Err(invalid("too many files"));
-        }
-        // Each part is dropped as soon as it was copied.
+        let mut big = HashMap::new();
+        let mut names = Names { starts: Vec::new(), parts: Vec::with_capacity(parts.len()) };
+        let mut count = 0u32;
         for part in parts {
-            let start = text.len() as u32;
-            text.push_str(&part.text);
-            names.extend(part.names.into_iter().map(|n| Name { start: n.start + start, ..n }));
-            for (record, extra) in part.extras {
-                let Some(record) = records.get_mut(record as usize) else {
+            // Without empty parts, every start is different.
+            if !part.names.is_empty() {
+                names.starts.push(count);
+                count = u32::try_from(part.names.len())
+                    .ok()
+                    .and_then(|len| count.checked_add(len))
+                    .filter(|&count| count < NONE)
+                    .ok_or_else(|| invalid("too many files"))?;
+                names.parts.push(PartNames { text: part.text, names: part.names, left: 0 });
+            }
+            for (i, extra) in part.extras {
+                let Some(record) = records.get_mut(i as usize) else {
                     continue;
                 };
                 match extra {
+                    Extra::Link => record.is_link = true,
+                    Extra::Size { .. } if record.is_dir => {}
                     Extra::Size { logical, on_disk } => {
-                        (record.logical, record.on_disk) = (logical, on_disk);
+                        record.is_big = !record.set_size(logical, on_disk);
+                        if record.is_big {
+                            big.insert(i, (logical, on_disk));
+                        }
                     }
-                    Extra::Reparse(tag) => record.reparse_tag = tag,
                 }
             }
         }
         // Last to first, so that each folder has its names in the order of the table.
-        for (i, name) in names.iter_mut().enumerate().rev() {
-            let parent = std::mem::replace(&mut name.parent, NONE);
-            let in_use = records.get(name.record as usize).is_some_and(|record| record.in_use);
-            if !in_use || name.record < FIRST_FILE {
-                continue;
-            }
-            // Names of deleted folders can be left over.
-            if let Some(folder) = records.get_mut(parent as usize)
-                && folder.in_use
-                && folder.is_dir
-                && folder.sequence == name.parent_sequence
-            {
-                name.parent = std::mem::replace(&mut folder.first_child, i as u32);
+        for (&start, part) in names.starts.iter().zip(&mut names.parts).rev() {
+            for (at, name) in part.names.iter_mut().enumerate().rev() {
+                let i = start + at as u32;
+                let parent = std::mem::replace(&mut name.parent, NONE);
+                let in_use = records.get(name.record as usize).is_some_and(|record| record.in_use);
+                if !in_use || name.record < FIRST_FILE {
+                    continue;
+                }
+                // Names of deleted folders can be left over.
+                if let Some(folder) = records.get_mut(parent as usize)
+                    && folder.in_use
+                    && folder.is_dir
+                    && folder.sequence == name.parent_sequence
+                {
+                    name.parent = std::mem::replace(&mut folder.logical, i);
+                    part.left += 1;
+                }
             }
         }
         if !records.get(ROOT as usize).is_some_and(|root| root.in_use && root.is_dir) {
             return Err(invalid("no root folder"));
         }
-        Ok(Self { records, names, text })
+        Ok(Self { records, big, names })
     }
 
     /// Calls `each` with the name, details and record of everything in a folder.
     /// A folder only gives its contents once, so a damaged table has no loops.
     pub fn take_children(&mut self, folder: u32, mut each: impl FnMut(&str, &FileInfo, u32)) {
-        let mut next = std::mem::replace(&mut self.records[folder as usize].first_child, NONE);
-        while let Some(name) = self.names.get(next as usize) {
+        let folder = &mut self.records[folder as usize];
+        debug_assert!(folder.is_dir);
+        let mut next = std::mem::replace(&mut folder.logical, NONE);
+        while next != NONE {
+            let part = self.names.part(next);
+            let PartNames { text, names, .. } = &self.names.parts[part];
+            let name = &names[(next - self.names.starts[part]) as usize];
             next = name.parent;
-            let text = &self.text[name.start as usize..][..name.len as usize];
-            each(text, &self.records[name.record as usize].info(name.record), name.record);
+            let text = &text[name.start as usize..][..name.len as usize];
+            each(text, &self.info(name.record), name.record);
+            // Makes room for the tree, which grows meanwhile.
+            let part = &mut self.names.parts[part];
+            part.left -= 1;
+            if part.left == 0 {
+                (part.text, part.names) = Default::default();
+            }
         }
     }
-}
 
-impl Record {
-    fn info(&self, record: u32) -> FileInfo {
-        let mut attributes = self.attributes & !(DIRECTORY | NORMAL);
-        if self.is_dir {
+    fn info(&self, i: u32) -> FileInfo {
+        let record = &self.records[i as usize];
+        let (logical, on_disk) = match self.big.get(&i).filter(|_| record.is_big) {
+            Some(&sizes) => sizes,
+            None if record.is_dir => (0, 0),
+            None => (record.logical as u64, record.on_disk as u64),
+        };
+        let mut attributes = record.attributes & !(DIRECTORY | NORMAL);
+        if record.is_dir {
             attributes |= DIRECTORY;
         } else if attributes == 0 {
             attributes = NORMAL;
         }
         FileInfo {
-            logical: self.logical,
-            on_disk: self.on_disk,
-            created: self.created,
-            modified: self.modified,
-            accessed: self.accessed,
+            logical,
+            on_disk,
+            created: record.created,
+            modified: record.modified,
+            accessed: record.accessed,
             attributes: attributes as u32,
-            reparse_tag: self.reparse_tag,
-            file_id: (self.sequence as u64) << 48 | record as u64,
+            // Only this bit of the tag matters.
+            reparse_tag: if record.is_link { NAME_SURROGATE } else { 0 },
+            file_id: (record.sequence as u64) << 48 | i as u64,
         }
+    }
+}
+
+impl Record {
+    /// Returns false if the sizes do not fit.
+    fn set_size(&mut self, logical: u64, on_disk: u64) -> bool {
+        let (Ok(logical), Ok(on_disk)) = (logical.try_into(), on_disk.try_into()) else {
+            return false;
+        };
+        (self.logical, self.on_disk) = (logical, on_disk);
+        true
     }
 }
 
@@ -444,6 +509,8 @@ fn read_part(bytes: &mut [u8], size: usize, first: u32, records: &mut [Record]) 
             read_record(bytes, i, record, &mut part);
         }
     }
+    part.text.shrink_to_fit();
+    part.names.shrink_to_fit();
     part
 }
 
@@ -477,6 +544,9 @@ fn read_record(bytes: &[u8], i: u32, record: &mut Record, part: &mut Part) -> Op
     if base == 0 {
         record.in_use = true;
         record.is_dir = flags & 2 != 0;
+        if record.is_dir {
+            record.logical = NONE;
+        }
         record.sequence = u16_at(bytes, 0x10)?;
     }
     for attribute in Attributes::new(bytes) {
@@ -515,18 +585,18 @@ fn read_record(bytes: &[u8], i: u32, record: &mut Record, part: &mut Part) -> Op
                 let Some((logical, on_disk)) = attribute.size() else {
                     continue;
                 };
-                if base == 0 {
-                    (record.logical, record.on_disk) = (logical, on_disk);
-                } else {
+                let is_done = base == 0 && (record.is_dir || record.set_size(logical, on_disk));
+                if !is_done {
                     part.extras.push((owner, Extra::Size { logical, on_disk }));
                 }
             }
             REPARSE_POINT => {
-                if let Some(tag) = attribute.value().and_then(|value| u32_at(value, 0)) {
+                let tag = attribute.value().and_then(|value| u32_at(value, 0));
+                if tag.is_some_and(|tag| tag & NAME_SURROGATE != 0) {
                     if base == 0 {
-                        record.reparse_tag = tag;
+                        record.is_link = true;
                     } else {
-                        part.extras.push((owner, Extra::Reparse(tag)));
+                        part.extras.push((owner, Extra::Link));
                     }
                 }
             }
@@ -744,6 +814,7 @@ mod tests {
     #[test]
     fn lists_folders_from_records() {
         let small = resident(DATA, &[1; 5]);
+        let huge = elsewhere(0, 0, [5 << 32, 5 << 32, 0], &[]);
         let big = elsewhere(0, 0, [8192, 5000, 0], &[]);
         let sparse = elsewhere(0x8000, 0, [1 << 20, 1 << 20, 4096], &[]);
         let long = "ü".repeat(200);
@@ -758,11 +829,16 @@ mod tests {
             (24, record(1, 23, &[sparse, elsewhere(0, 9, [1, 1, 1], &[])])),
             (25, record(0, 0, &[name(5, 3, "deleted")])),
             (26, record(1, 0, &[name(21, 3, "in a file")])),
+            (27, record(1, 0, &[name(20, 3, "huge"), huge])),
         ]);
         let entry = |name: &str, logical, on_disk| (name.to_owned(), logical, on_disk);
         assert_eq!(list(&mut table, ROOT), [entry("folder name", 0, 0), entry("link", 5, 8)]);
-        let inside =
-            [entry("small", 5, 8), entry(&long, 5000, 8192), entry("sparse", 1 << 20, 4096)];
+        let inside = [
+            entry("small", 5, 8),
+            entry(&long, 5000, 8192),
+            entry("sparse", 1 << 20, 4096),
+            entry("huge", 5 << 32, 5 << 32),
+        ];
         assert_eq!(list(&mut table, 20), inside);
         assert_eq!(list(&mut table, 20), [], "only once");
     }

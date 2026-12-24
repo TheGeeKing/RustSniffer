@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 const BUFFER_BYTES: usize = 64 * 1024;
 /// Set in reparse tags that point somewhere else (junctions, symlinks), as
 /// opposed to tags on real content such as OneDrive folders.
-const NAME_SURROGATE: u32 = 0x2000_0000;
+pub const NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// NUL-terminated path in the form given by `raw_path`.
 pub type RawPath = Vec<u16>;
