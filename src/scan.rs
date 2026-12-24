@@ -4,8 +4,10 @@
 //! tree. Directory listings already carry sizes, times and attributes, so files
 //! are only opened for rare cases (hard links during a refresh, streams).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
+#[cfg(windows)]
+use std::io::ErrorKind;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -15,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::drives::{self, Space};
 #[cfg(windows)]
 use crate::elevated::{self, Helper, Launch};
+#[cfg(windows)]
+use crate::file_table::{self, FileTable};
 use crate::sys::{self, DirBuffer, FileInfo, RawName, RawPath};
 use crate::tree::{Entry, Listing, NodeId, ROOT, Tree, flags, same_name};
 use crate::watch::{Folders, Watcher};
@@ -42,11 +46,13 @@ pub struct Options {
     pub threads: Option<usize>,
     pub streams: bool,
     pub watch: bool,
+    /// Read the file table of whole NTFS drives, where rights allow it.
+    pub file_table: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { threads: None, streams: false, watch: true }
+        Self { threads: None, streams: false, watch: true, file_table: true }
     }
 }
 
@@ -88,11 +94,26 @@ pub(crate) struct Shared {
     log: Mutex<VecDeque<LogEntry>>,
     log_total: AtomicU64,
     timing: Mutex<(Instant, Option<Duration>)>,
+    /// Volume with a file table to try, and the threads to read it with.
+    #[cfg(windows)]
+    volume: Option<(RawPath, usize)>,
+    /// Whether the last full pass came from the file table.
+    from_table: AtomicBool,
+    late: Mutex<Late>,
     /// Called after live changes and at the end of a pass.
     notify: Mutex<Option<Notify>>,
     /// Set by the watcher when the system dropped change notifications.
     pub(crate) missed_changes: AtomicBool,
     pub(crate) folders: Folders,
+}
+
+/// Changes reported while the file table is read, which may be older than them.
+/// They wait until its contents are in the tree.
+#[derive(Default)]
+struct Late {
+    /// Passes reading the table. A stopped one can overlap with the next.
+    readers: usize,
+    changes: HashMap<String, bool>,
 }
 
 /// A scanned folder that can be refreshed and kept up to date. Dropping it
@@ -120,11 +141,22 @@ impl Scan {
             volume.as_ref().filter(|v| options.streams && v.has_streams).map(|v| v.cluster);
         let hard_links = volume.is_some_and(|v| v.has_file_ids);
         let tree = Tree::new(&root.to_string_lossy());
-        let shared = Arc::new(Shared::new(tree, path, hard_links, cluster));
-
         let threads = options.threads.unwrap_or_else(|| {
             thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, MAX_THREADS)
         });
+        #[allow(unused_mut)]
+        let mut shared = Shared::new(tree, path, hard_links, cluster);
+        #[cfg(windows)]
+        if options.file_table
+            && hard_links
+            && cluster.is_none()
+            && drives::is_root(&root)
+            && !drives::is_remote(&root)
+        {
+            shared.volume = Some((sys::volume_path(&shared.root), threads));
+        }
+        let shared = Arc::new(shared);
+
         for _ in 0..threads.max(1) {
             let shared = Arc::clone(&shared);
             thread::Builder::new().name("scan".into()).spawn(move || worker(&shared))?;
@@ -260,6 +292,11 @@ impl Scan {
         }
     }
 
+    /// Whether the last full pass read the file table of the drive.
+    pub fn is_from_table(&self) -> bool {
+        self.shared.from_table.load(Ordering::Relaxed)
+    }
+
     pub fn space(&self) -> Option<Space> {
         *self.space.lock().unwrap()
     }
@@ -316,6 +353,10 @@ impl Shared {
             timing: Mutex::new((Instant::now(), None)),
             missed_changes: AtomicBool::new(false),
             folders: Folders::default(),
+            #[cfg(windows)]
+            volume: None,
+            from_table: AtomicBool::new(false),
+            late: Mutex::default(),
             notify: Mutex::default(),
         }
     }
@@ -501,6 +542,13 @@ impl Shared {
     /// Brings one path up to date after a change notification. `is_new` is for
     /// a folder that may have taken the place of another one.
     pub(crate) fn refresh_path(&self, relative: &str, is_new: bool) {
+        {
+            let mut late = self.late.lock().unwrap();
+            if late.readers > 0 {
+                *late.changes.entry(relative.to_owned()).or_default() |= is_new;
+                return;
+            }
+        }
         let path = sys::join_text(&self.root, relative);
         let Ok(found) = sys::stat(&path) else {
             // Locked by the system. A later change will report it again.
@@ -620,6 +668,10 @@ fn worker(shared: &Shared) {
     let mut ids = Vec::new();
 
     while let Some(job) = shared.next_job() {
+        #[cfg(windows)]
+        if job.pass == Pass::Full && job.node == ROOT && read_table(shared, &job) {
+            continue;
+        }
         if job.pass != Pass::Full {
             shared.refreshed.lock().unwrap().insert(job.node);
         } else if shared.refreshed.lock().unwrap().contains(&job.node) {
@@ -646,6 +698,84 @@ fn worker(shared: &Shared) {
 
         store(shared, &job, result, stopped, &listing, &mut subdirs, &mut ids);
     }
+}
+
+/// Does a full pass with the file table of the drive. Returns false if that is not
+/// possible and the folders have to be read instead.
+#[cfg(windows)]
+fn read_table(shared: &Shared, job: &Job) -> bool {
+    shared.from_table.store(false, Ordering::Relaxed);
+    let Some((volume, threads)) = &shared.volume else {
+        return false;
+    };
+    shared.late.lock().unwrap().readers += 1;
+    let table = FileTable::read(volume, *threads, || shared.is_current(job));
+    let left = match table {
+        Ok(table) => {
+            shared.from_table.store(true, Ordering::Relaxed);
+            Some(store_table(shared, job, table))
+        }
+        Err(error) => {
+            // Without administrator rights, this is what always happens.
+            if !matches!(error.kind(), ErrorKind::PermissionDenied | ErrorKind::Interrupted) {
+                shared.log(format!("Reading folders, because the file table failed: {error}"));
+            }
+            None
+        }
+    };
+    let changes = {
+        let mut late = shared.late.lock().unwrap();
+        late.readers -= 1;
+        if late.readers == 0 { std::mem::take(&mut late.changes) } else { HashMap::new() }
+    };
+    for (path, is_new) in changes {
+        shared.refresh_path(&path, is_new);
+    }
+    if let Some(left) = &left {
+        shared.complete(job, left.iter().cloned());
+    }
+    left.is_some()
+}
+
+/// Puts a whole drive in the tree. Returns the folders left to read as usual.
+#[cfg(windows)]
+fn store_table(shared: &Shared, job: &Job, mut table: FileTable) -> Vec<(NodeId, RawPath)> {
+    let mut listing = Listing::default();
+    let mut subdirs: Vec<(usize, u32)> = Vec::new();
+    let mut ids = Vec::new();
+    let mut left = Vec::new();
+    let mut folders = vec![(ROOT, file_table::ROOT)];
+    let mut count = 0u32;
+    while let Some((node, record)) = folders.pop() {
+        count += 1;
+        if count.is_multiple_of(256) && !shared.is_current(job) {
+            break;
+        }
+        if shared.refreshed.lock().unwrap().contains(&node) {
+            // Another pass read it since, so the table may be older.
+            left.push((node, sys::raw_path(Path::new(&shared.tree.lock().unwrap().path(node)))));
+            continue;
+        }
+        listing.clear();
+        subdirs.clear();
+        table.take_children(record, |name, info, record| {
+            let (mut entry, descend) = shared.entry(info);
+            if descend {
+                subdirs.push((listing.len(), record));
+            } else if !info.is_dir() && shared.is_duplicate(info, Pass::Full, RawPath::default) {
+                entry.flags |= flags::HARD_LINK_DUPLICATE;
+            }
+            listing.push(name.chars(), entry);
+        });
+        let mut tree = shared.tree.lock().unwrap();
+        tree.merge(node, &listing, true, false, &mut ids);
+        tree.set_unreadable(node, false);
+        drop(tree);
+        if !ids.is_empty() {
+            folders.extend(subdirs.iter().map(|&(i, record)| (ids[i], record)));
+        }
+    }
+    left
 }
 
 /// Puts what was read of a folder in the tree, and queues its subfolders.

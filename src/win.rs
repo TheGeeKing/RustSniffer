@@ -296,6 +296,12 @@ pub fn raw_path(path: &Path) -> Vec<u16> {
     prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain([0]).collect()
 }
 
+/// Turns the root of a drive, `\\?\C:\`, into the volume itself, `\\?\C:`.
+pub fn volume_path(root: &[u16]) -> Vec<u16> {
+    let end = root.iter().rposition(|&c| c != 0 && c != b'\\' as u16).map_or(0, |i| i + 1);
+    root[..end].iter().copied().chain([0]).collect()
+}
+
 /// Fails if a folder cannot be listed.
 pub fn check_dir(path: &[u16]) -> io::Result<()> {
     open(path, FILE_LIST_DIRECTORY, 0).map(drop)
@@ -342,7 +348,7 @@ fn ticks(time: FILETIME) -> i64 {
 }
 
 /// Converts 100 ns ticks since 1601 to seconds since 1970.
-fn unix_time(ticks: i64) -> u32 {
+pub fn unix_time(ticks: i64) -> u32 {
     (ticks / 10_000_000 - 11_644_473_600).clamp(0, u32::MAX as i64) as u32
 }
 

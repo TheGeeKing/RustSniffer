@@ -8,6 +8,8 @@ pub mod drives;
 #[cfg(windows)]
 pub mod elevated;
 pub mod export;
+#[cfg(windows)]
+mod file_table;
 pub mod filter;
 pub mod format;
 pub mod scan;
