@@ -669,7 +669,12 @@ fn worker(shared: &Shared) {
 
     while let Some(job) = shared.next_job() {
         #[cfg(windows)]
-        if job.pass == Pass::Full && job.node == ROOT && read_table(shared, &job) {
+        if job.pass == Pass::Full
+            && job.node == ROOT
+            // Otherwise what is left of a table comes here again, without end.
+            && !shared.refreshed.lock().unwrap().contains(&ROOT)
+            && read_table(shared, &job)
+        {
             continue;
         }
         if job.pass != Pass::Full {
