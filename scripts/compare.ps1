@@ -26,6 +26,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
+# Every program starts in a folder of its own.
+$Folder = (Resolve-Path -LiteralPath $Folder).ProviderPath
 $work = Join-Path ([IO.Path]::GetTempPath()) "rustsniffer-compare-$PID"
 
 Add-Type @'
@@ -76,7 +78,7 @@ function Measure-Program($name, $exe, $run) {
                 PrivateMB = $process.PrivateMemorySize64 / 1MB; WorkingMB = $process.WorkingSet64 / 1MB
             })
             if ($now - [math]::Max($last, $busy) -gt $Quiet -and $now -gt $Quiet + 2) { break }
-            if ($now -gt $Limit) { Write-Warning "$name, run ${run}: still busy after $Limit seconds, times are too long"; break }
+            if ($now -gt $Limit) { Write-Warning "$name, run ${run}: still busy after $Limit seconds, left out"; return }
         }
         if ($Samples) { $list | Export-Csv (Join-Path $Samples "$name-$run.csv") }
         [pscustomobject]@{
