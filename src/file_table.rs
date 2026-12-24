@@ -15,6 +15,7 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr;
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
 
 use windows_sys::Wdk::Storage::FileSystem::NtFlushBuffersFileEx;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
@@ -37,6 +38,9 @@ const FLUSH_FLAGS_NO_SYNC: u32 = 2;
 const MAX_THREADS: usize = 4;
 /// Read at once by each thread.
 const PART_BYTES: usize = 1 << 20;
+/// How often to read a part with a damaged record, and the time between.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_millis(20);
 /// Reads that bypass the cache need this alignment, on all known disks.
 const PAGE: usize = 4096;
 /// Unit of the check values that guard against half-written records.
@@ -169,9 +173,21 @@ impl FileTable {
                     if !go_on() {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    let bytes =
-                        buffer.fill(&disk, job.offset, job.records.len() * layout.record)?;
-                    let part = read_part(bytes, layout.record, job.first, job.records);
+                    // A record can be half written just now, but not for long.
+                    let mut tries = 0;
+                    let part = loop {
+                        let len = job.records.len() * layout.record;
+                        let bytes = buffer.fill(&disk, job.offset, len)?;
+                        if let Some(part) = read_part(bytes, layout.record, job.first, job.records)
+                        {
+                            break part;
+                        }
+                        tries += 1;
+                        if tries == TRIES {
+                            return Err(invalid("a record is damaged"));
+                        }
+                        thread::sleep(PAUSE);
+                    };
                     parts.lock().unwrap().push((i, part));
                 }
             };
@@ -501,17 +517,21 @@ fn signed(bytes: &[u8]) -> Option<i64> {
     Some(i64::from_le_bytes(all))
 }
 
-fn read_part(bytes: &mut [u8], size: usize, first: u32, records: &mut [Record]) -> Part {
+/// Returns `None` if a file in use is damaged, since a folder could go missing with it.
+fn read_part(bytes: &mut [u8], size: usize, first: u32, records: &mut [Record]) -> Option<Part> {
     let mut part = Part::default();
     for ((bytes, record), i) in bytes.chunks_exact_mut(size).zip(records).zip(first..) {
-        // Records never used or half written are skipped, like deleted ones.
-        if fix(bytes).is_some() {
-            read_record(bytes, i, record, &mut part);
+        *record = UNUSED;
+        let is_used = u16_at(bytes, 0x16)? & 1 != 0;
+        // The system marks records it found to be damaged. Others were never used.
+        if bytes.starts_with(b"BAAD") || (bytes.starts_with(b"FILE") && is_used) {
+            fix(bytes)?;
+            read_record(bytes, i, record, &mut part)?;
         }
     }
     part.text.shrink_to_fit();
     part.names.shrink_to_fit();
-    part
+    Some(part)
 }
 
 /// Checks a record, and puts back the bytes that check values took the place of.
@@ -535,9 +555,6 @@ fn fix(bytes: &mut [u8]) -> Option<()> {
 
 fn read_record(bytes: &[u8], i: u32, record: &mut Record, part: &mut Part) -> Option<()> {
     let flags = u16_at(bytes, 0x16)?;
-    if flags & 1 == 0 {
-        return None;
-    }
     // Set if this holds what did not fit in another record.
     let base = u64_at(bytes, 0x20)? & 0xFFFF_FFFF_FFFF;
     let owner = if base == 0 { i } else { u32::try_from(base).ok()? };
@@ -799,7 +816,7 @@ mod tests {
             bytes[i * RECORD..][..RECORD].copy_from_slice(&file);
         }
         let mut records = vec![UNUSED; count];
-        let part = read_part(&mut bytes, RECORD, 0, &mut records);
+        let part = read_part(&mut bytes, RECORD, 0, &mut records).unwrap();
         FileTable::join(records, vec![part]).unwrap()
     }
 
@@ -863,6 +880,22 @@ mod tests {
                 Attributes::new(&bytes).for_each(|attribute| drop(pieces(&attribute, 4096)));
             }
         }
+    }
+
+    #[test]
+    fn damaged_files_are_not_left_out() {
+        let read = |mut bytes: Vec<u8>| read_part(&mut bytes, RECORD, 0, &mut [UNUSED]).is_some();
+        let folder = record(3, 0, &[name(5, 5, "folder")]);
+        assert!(read(folder.clone()) && read(vec![0; RECORD]));
+        let mut half_written = folder.clone();
+        half_written[RECORD - 1] ^= 1;
+        assert!(!read(half_written.clone()));
+        // Deleted, so nothing is missing.
+        half_written[0x16] = 2;
+        assert!(read(half_written));
+        let mut marked = folder;
+        marked[..4].copy_from_slice(b"BAAD");
+        assert!(!read(marked));
     }
 
     #[test]
