@@ -5,6 +5,8 @@
 //! its scans are not affected, so they move on to the next window.
 
 use std::cell::{Cell, RefCell};
+#[cfg(windows)]
+use std::env;
 use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,15 @@ const ATTEMPTS: u32 = 5;
 const STABLE: Duration = Duration::from_secs(60);
 /// Time given to a driver to restart.
 const PAUSE: Duration = Duration::from_millis(500);
+
+/// Keeps out what other programs add to everything that uses Vulkan, except for
+/// what picks the graphics card in laptops with two. Overlays for games, like the
+/// ones of OBS or Overwolf, took 20 to 40 MB on one computer.
+#[cfg(windows)]
+const LAYERS: [(&str, &str); 2] = [
+    ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+    ("VK_LOADER_LAYERS_ALLOW", "*optimus*,*switchable*"),
+];
 
 /// Why the connection was lost, if it was.
 #[derive(Clone, Default)]
@@ -56,7 +67,15 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
     let mut backends = Some(Backends::from_env().unwrap_or(preferred));
     loop {
         let options = options(place.borrow().clone(), backends);
+        #[cfg(windows)]
+        let own_layers = keep_layers_out();
         let start = |cc: &eframe::CreationContext| {
+            // Programs opened from here inherit the variables, and games want their
+            // overlays.
+            #[cfg(windows)]
+            if own_layers {
+                let_layers_in();
+            }
             watch(cc, &loss);
             let mut app_slot = app.borrow_mut();
             if let Some(create) = create.take() {
@@ -104,6 +123,27 @@ pub fn run(window: ViewportBuilder, create: impl FnOnce(&Context) -> App) -> efr
         }
         thread::sleep(PAUSE);
         opened = Instant::now();
+    }
+}
+
+/// Returns false if the user has settings of their own for this.
+#[cfg(windows)]
+fn keep_layers_out() -> bool {
+    let free = LAYERS.iter().all(|(name, value)| env::var_os(name).is_none_or(|v| v == *value));
+    if free {
+        for (name, value) in LAYERS {
+            // SAFETY: always safe on Windows.
+            unsafe { env::set_var(name, value) };
+        }
+    }
+    free
+}
+
+#[cfg(windows)]
+fn let_layers_in() {
+    for (name, _) in LAYERS {
+        // SAFETY: always safe on Windows.
+        unsafe { env::remove_var(name) };
     }
 }
 
