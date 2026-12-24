@@ -547,5 +547,5 @@ fn the_file_table_matches_the_folders() {
         println!("{what}: {count}\n    {}", examples.join("\n    "));
         different += if what == "closed" { 0 } else { count };
     }
-    assert!(different < same / 100, "{different} differences");
+    assert!(different * 100 < same, "{different} differences");
 }
