@@ -22,6 +22,14 @@ RustSniffer uses a lot of memory even for small scans because it draws on the gr
 
 These are medians of three runs on Windows 10 with a Ryzen 7 5800X and SSDs. SpaceSniffer scanned the largest set only twice, in 472 and 761 s, and the table shows the faster run. The files were already in the disk cache, and other programs were running. Memory is private memory. No program had administrator rights.
 
+The README shows the boxes view of RustSniffer. These are the numbers for the tree view:
+
+| | 193,000 | 1.3 million | 6.8 million | 1.3 million, as administrator |
+| --- | ---: | ---: | ---: | ---: |
+| Time | 0.66 s | 2.6 s | 16 s | 2.2 s |
+| Memory after the scan | 181 MB | 260 MB | 634 MB | 268 MB |
+| Peak memory | 185 MB | 285 MB | 722 MB | 332 MB |
+
 ### As administrator
 
 With administrator rights, RustSniffer and WinDirStat can read the file table of an NTFS drive instead of its folders. SpaceSniffer cannot. This was measured on the drive with 1.3 million files and folders.
