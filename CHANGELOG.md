@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/TheGeeKing/RustSniffer/compare/v1.0.0...v1.1.0) (2026-12-24)
+
+
+### Features
+
+* update the program automatically ([#3](https://github.com/TheGeeKing/RustSniffer/issues/3)) ([c7c2811](https://github.com/TheGeeKing/RustSniffer/commit/c7c28112079ea1be56516617b43ac4117ea08b6b))
+
 ## 1.0.0 (2026-12-23)
 
 
