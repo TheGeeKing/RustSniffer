@@ -40,7 +40,7 @@ cargo run --release -- C:\Windows    # scan a folder right away
 - Shows free space, always in the bottom right corner, and space that was not scanned or not accessible
 - Several views at once, as tabs, side by side or in their own windows. Views on the same drive share one scan.
 - Right-click any element for its Explorer context menu. On Linux and macOS, the menu can open it, show it in the file manager or move it to the trash.
-- As administrator, reads the file table of whole NTFS drives, which takes far less work than going through all folders (Windows)
+- When run as administrator, scans whole NTFS drives through their file table, which takes far less processor time than going through all folders (Windows)
 - Folders that need administrator rights can be added afterwards, without a new scan (Windows)
 - Saves snapshots of a scan to open later, and opens lists written by `du -a`
 - Text reports with editable templates and a preview
@@ -71,7 +71,7 @@ You can also drop folders and snapshots on the window.
 
 ## Filters
 
-Separate parts with `;`. A leading `|` excludes. Names, types and tags are alternatives to each other, and all other parts must hold too.
+Separate parts with `;`. A leading `|` excludes. Matching any one of the names, types and tags is enough. All other parts must match too.
 
 | Filter | Shows |
 | --- | --- |
@@ -104,7 +104,7 @@ Settings are stored as `RustSniffer/rustsniffer.toml` in `%APPDATA%` on Windows,
 
 ## Updates
 
-The downloads from the releases page keep themselves up to date. At each start, they ask GitHub for the latest version, and nothing else is sent. A newer one is downloaded in the background, checked against the signature of the release, and installed when you close the program. **Help > Updates** shows where this stands and can restart right away.
+The downloads from the releases page keep themselves up to date. At each start, they ask GitHub for the latest version, and nothing else is sent. A newer one is downloaded in the background, checked against the signature of the release, and installed when you close the program. **Help > Updates** shows the progress and can restart the program right away.
 
 Under **File > Settings > Behavior**, you can choose to be asked first, or turn the check off. It is also skipped for command lines with `autoclose`, and in programs built from source. If the program is in a folder that you cannot write to, it only tells you about new versions.
 
@@ -114,7 +114,7 @@ Under **File > Settings > Behavior**, you can choose to be asked first, or turn 
 - On NTFS, a file with several hard links counts once, under whichever link is read first. If that link is deleted while the scan is open, the others count as zero until the next scan.
 - Junctions and symbolic links are listed but not followed. Neither are other drives mounted inside the scanned folder.
 - On Linux and macOS, folders you have no right to read count as zero. Run the program as root to include them.
-- On Windows, they count as zero until you choose **Read as administrator** in the status bar. This adds them to the open scan through a helper process, which Windows asks you to allow and which exits when it is done. A new scan keeps their last known sizes. Their alternate data streams are not listed, and changes inside them do not show up live.
+- On Windows, such folders count as zero until you choose **Read as administrator** in the status bar. This adds them to the open scan through a helper process, which Windows asks you to allow and which exits when it is done. A new scan keeps their last known sizes. Their alternate data streams are not listed, and changes inside them do not show up live.
 
 ## Live updates on Linux
 
@@ -144,11 +144,13 @@ See the [roadmap](ROADMAP.md) for what comes next.
 | Memory after the scan | 638 MB | **634 MB** | 1,233 MB | 3,106 MB |
 | Peak memory | 728 MB | **722 MB** | 1,345 MB | 3,109 MB |
 
-RustSniffer starts from a high base because it draws on the graphics card with Vulkan. An empty window takes about 130 MB, nearly all of it for Vulkan and the graphics drivers, so this depends on the graphics card. It grows slowly from there: between the two larger sets, each file or folder added about 70 bytes, against about 190 in WinDirStat.
+RustSniffer uses a lot of memory even for small scans because it draws on the graphics card with Vulkan. An empty window takes about 130 MB, nearly all of it for Vulkan and the graphics drivers, so expect a different number with another graphics card. Larger scans add little to that: between the two larger sets, each file or folder took about 70 more bytes, against about 190 in WinDirStat.
 
-Median of three runs (for SpaceSniffer on the largest set, the faster of two: the other took 761 s) on Windows 10 with a Ryzen 7 5800X and SSDs, with the files already in the disk cache and other programs running. Memory is private memory. All programs ran without administrator rights.
+These are medians of three runs on Windows 10 with a Ryzen 7 5800X and SSDs. SpaceSniffer scanned the largest set only twice, in 472 and 761 s, and the table shows the faster run. The files were already in the disk cache, and other programs were running. Memory is private memory. No program had administrator rights.
 
-As administrator, RustSniffer and WinDirStat read the file table of an NTFS drive instead of its folders. SpaceSniffer has no such mode. For the 1.3 million files and folders:
+### As administrator
+
+With administrator rights, RustSniffer and WinDirStat can read the file table of an NTFS drive instead of its folders. SpaceSniffer cannot. For the same 1.3 million files and folders:
 
 | | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 |
 | --- | ---: | ---: | ---: |
@@ -157,9 +159,13 @@ As administrator, RustSniffer and WinDirStat read the file table of an NTFS driv
 | Memory after the scan | **244 MB** | 268 MB | 308 MB |
 | Peak memory | **324 MB** | 332 MB | 508 MB |
 
-Going through the folders takes RustSniffer 17 s of processor time for the same drive, spread over many threads. That is about as fast while they are in the disk cache, as they were here. The file table always comes from the disk. Some systems refuse to give it, even to an administrator. Both programs then read the folders.
+Going through the folders of this drive takes RustSniffer 17 s of processor time. Many threads share that work, so the scan itself is about as fast as with the file table, at least while the folders are in the disk cache, as they were here. The file table is always read from the disk.
 
-To measure again, with your own copies of the other programs:
+Windows can refuse access to the file table, even to an administrator. Both programs then go through the folders.
+
+### Measure it yourself
+
+With your own copies of the other programs:
 
 ```powershell
 cargo build --release
@@ -178,7 +184,7 @@ cargo run --release --bin scan -- C:\ [threads]
 pwsh scripts/screenshots.ps1
 ```
 
-This retakes the pictures above and saves them in `docs`. They show a made-up drive from `examples/mock.rs`, never real files.
+This retakes the pictures above and saves them in `docs`. They show a made-up drive from `examples/mock.rs`.
 
 ## Releases
 
