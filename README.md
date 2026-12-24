@@ -15,6 +15,38 @@ A fast disk space visualizer for Windows, Linux and macOS, written in Rust. It s
 
 </details>
 
+## Benchmark
+
+Without administrator rights, RustSniffer scanned at least twice as fast as WinDirStat and nine times as fast as SpaceSniffer:
+
+| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 | SpaceSniffer 2.2.0.27 |
+| --- | ---: | ---: | ---: | ---: |
+| **193,000 files and folders** | | | | |
+| Scan time | 0.67 s | **0.66 s** | 1.6 s | 6.1 s |
+| Memory after the scan | 186 MB | 181 MB | **49 MB** | 170 MB |
+| Peak memory | 208 MB | 185 MB | **55 MB** | 173 MB |
+| **1.3 million files and folders** | | | | |
+| Scan time | **2.5 s** | 2.6 s | 6.5 s | 46 s |
+| Memory after the scan | 264 MB | 260 MB | **259 MB** | 679 MB |
+| Peak memory | 294 MB | **285 MB** | 301 MB | 682 MB |
+| **6.8 million files and folders** | | | | |
+| Scan time | 21 s | **16 s** | 54 s | 472 s |
+| Memory after the scan | 638 MB | **634 MB** | 1,233 MB | 3,106 MB |
+| Peak memory | 728 MB | **722 MB** | 1,345 MB | 3,109 MB |
+
+An empty window already takes about 130 MB, because RustSniffer draws on the graphics card with Vulkan. After that, it needs less than half the memory per file that WinDirStat does.
+
+As administrator, RustSniffer and WinDirStat can read the file table of an NTFS drive instead of going through its folders. SpaceSniffer cannot. For the same 1.3 million files and folders:
+
+| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 |
+| --- | ---: | ---: | ---: |
+| Time until done | 2.6 s | **2.2 s** | 3.2 s |
+| Processor time | 2.4 s | **2.1 s** | 4.8 s |
+| Memory after the scan | **244 MB** | 268 MB | 308 MB |
+| Peak memory | **324 MB** | 332 MB | 508 MB |
+
+See [how this was measured](docs/technical.md#benchmark), and how to repeat it on your own computer.
+
 ## Install
 
 Download the file for your system from the [releases](../../releases) and unpack it.
@@ -114,17 +146,6 @@ Under **File > Settings > Behavior**, you can choose to be asked first, or turn 
 - Live updates need a file system that reports changes, which some network drives do not.
 
 See the [roadmap](ROADMAP.md) for what comes next.
-
-## Speed and memory
-
-Scanning a system drive with 6.8 million files and folders, without administrator rights:
-
-| | RustSniffer (tree) | WinDirStat 2.9.3 | SpaceSniffer 2.2.0.27 |
-| --- | ---: | ---: | ---: |
-| Scan time | **16 s** | 54 s | 472 s |
-| Memory after the scan | **634 MB** | 1,233 MB | 3,106 MB |
-
-On small folders, WinDirStat uses less memory, because RustSniffer needs about 130 MB just to draw its window with Vulkan. The [benchmark](docs/technical.md#benchmark) has all the results, including scans as administrator, and how they were measured.
 
 ## Technical notes
 

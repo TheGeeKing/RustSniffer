@@ -16,20 +16,7 @@ On Linux, every folder has to be watched separately, up to a system limit. If th
 
 ## Benchmark
 
-| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 | SpaceSniffer 2.2.0.27 |
-| --- | ---: | ---: | ---: | ---: |
-| **193,000 files and folders** | | | | |
-| Scan time | 0.67 s | **0.66 s** | 1.6 s | 6.1 s |
-| Memory after the scan | 186 MB | 181 MB | **49 MB** | 170 MB |
-| Peak memory | 208 MB | 185 MB | **55 MB** | 173 MB |
-| **1.3 million files and folders** | | | | |
-| Scan time | **2.5 s** | 2.6 s | 6.5 s | 46 s |
-| Memory after the scan | 264 MB | 260 MB | **259 MB** | 679 MB |
-| Peak memory | 294 MB | **285 MB** | 301 MB | 682 MB |
-| **6.8 million files and folders** | | | | |
-| Scan time | 21 s | **16 s** | 54 s | 472 s |
-| Memory after the scan | 638 MB | **634 MB** | 1,233 MB | 3,106 MB |
-| Peak memory | 728 MB | **722 MB** | 1,345 MB | 3,109 MB |
+The results are in the [README](../README.md#benchmark).
 
 RustSniffer uses a lot of memory even for small scans because it draws on the graphics card with Vulkan. An empty window takes about 130 MB, nearly all of it for Vulkan and the graphics drivers, so expect a different number with another graphics card. Larger scans add little to that: between the two larger sets, each file or folder took about 70 more bytes, against about 190 in WinDirStat.
 
@@ -37,14 +24,7 @@ These are medians of three runs on Windows 10 with a Ryzen 7 5800X and SSDs. Spa
 
 ### As administrator
 
-With administrator rights, RustSniffer and WinDirStat can read the file table of an NTFS drive instead of its folders. SpaceSniffer cannot. For the same 1.3 million files and folders:
-
-| | RustSniffer (boxes) | RustSniffer (tree) | WinDirStat 2.9.3 |
-| --- | ---: | ---: | ---: |
-| Time until done | 2.6 s | **2.2 s** | 3.2 s |
-| Processor time | 2.4 s | **2.1 s** | 4.8 s |
-| Memory after the scan | **244 MB** | 268 MB | 308 MB |
-| Peak memory | **324 MB** | 332 MB | 508 MB |
+With administrator rights, RustSniffer and WinDirStat can read the file table of an NTFS drive instead of its folders. SpaceSniffer cannot. This was measured on the drive with 1.3 million files and folders.
 
 Going through the folders of this drive takes RustSniffer 17 s of processor time. Many threads share that work, so the scan itself is about as fast as with the file table, at least while the folders are in the disk cache, as they were here. The file table is always read from the disk.
 
